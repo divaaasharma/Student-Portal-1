@@ -70,6 +70,7 @@ export interface StudentPublicProfile {
   can_message?: boolean;
   friendship_status?: "none" | "pending_sent" | "pending_received" | "accepted";
   friendship_request_id?: string | null;
+  has_avatar?: boolean;
 }
 
 export interface StudentBlockedUser {

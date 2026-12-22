@@ -16,11 +16,11 @@ import StudentDashboard from "./components/StudentDashboard";
 import StudentDocuments from "./components/StudentDocuments";
 import StudentSavedNotes from "./components/StudentSavedNotes";
 import StudentNav from "./components/StudentNav";
+import StudentAvatar from "./components/StudentAvatar";
 import StudentSettings from "./components/StudentSettings";
 import { STUDENT_PATHS } from "./routes";
 import { StudentSessionProvider, useStudentSession } from "./session";
 import { STUDENT_WORKSPACE_TITLE } from "./types";
-import { initials } from "./ui/format";
 import { SidebarResizeHandle } from "./ui/SidebarResizeHandle";
 import { portalThemeStyle } from "./ui/tokens";
 import { LEFT_SIDEBAR_LIMITS, LEFT_SIDEBAR_WIDTH_KEY, useResizablePanel } from "./ui/useResizablePanel";
@@ -88,9 +88,12 @@ const StudentHeader: React.FC<{ open: boolean; onOpen: () => void }> = ({ open, 
           aria-label="Open student profile settings"
           className="flex min-w-0 cursor-pointer items-center gap-2 rounded-full bg-white/10 py-1 pl-1 pr-3 text-[var(--sp-navy-ink)] no-underline transition-colors hover:bg-white/20 hover:text-[var(--sp-navy-ink)]"
         >
-          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--sp-action)] text-xs font-bold text-[var(--sp-action-ink)]">
-            {initials(profile.full_name)}
-          </span>
+          <StudentAvatar
+            name={profile.full_name}
+            hasAvatar={profile.has_avatar}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--sp-action)] text-xs font-bold text-[var(--sp-action-ink)]"
+            imageClassName="h-8 w-8 shrink-0 rounded-full object-cover"
+          />
           <span className="min-w-0">
             <span className="block max-w-[9rem] truncate text-sm font-semibold text-[var(--sp-navy-ink)] sm:max-w-[14rem]">
               {profile.full_name}

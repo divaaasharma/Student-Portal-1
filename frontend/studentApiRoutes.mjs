@@ -4,7 +4,7 @@
  * so the portal stays live without the monorepo Python API.
  */
 import crypto from "crypto";
-import { readFileSync } from "fs";
+import fs, { readFileSync } from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import {
@@ -307,13 +307,40 @@ function communityDirectory(store, user) {
   };
 }
 
+const AVATAR_MAX_BYTES = 5 * 1024 * 1024;
+const avatarDir = path.join(process.env.STUDENT_DATA_DIR || path.join(process.cwd(), ".data"), "avatars");
+
+function avatarPaths(userId) {
+  const id = String(userId || "").replace(/[^a-zA-Z0-9_-]/g, "");
+  return {
+    bin: path.join(avatarDir, `${id}.bin`),
+    meta: path.join(avatarDir, `${id}.json`),
+  };
+}
+
+function detectAvatarType(data) {
+  if (!data || data.length < 12) return null;
+  if (data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47) return "image/png";
+  if (data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return "image/jpeg";
+  if (data.subarray(0, 4).toString("ascii") === "RIFF" && data.subarray(8, 12).toString("ascii") === "WEBP") {
+    return "image/webp";
+  }
+  return null;
+}
+
+function studentHasAvatar(user) {
+  if (!user?.user_id) return false;
+  return fs.existsSync(avatarPaths(user.user_id).bin);
+}
+
 function settingsPayload(user) {
+  const hasAvatar = studentHasAvatar(user);
   return {
     ...publicProfile(user, { includePrivate: true }),
     email: user.email,
     phone_e164: user.phone_e164 || null,
-    has_avatar: Boolean(user.has_avatar),
-    avatar_url: user.avatar_url || null,
+    has_avatar: hasAvatar,
+    avatar_url: hasAvatar ? "/api/student/settings/avatar" : null,
     privacy: user.privacy || {
       show_institution: true,
       show_course_year: true,
@@ -1040,7 +1067,10 @@ export function mountStudentApiRoutes(app) {
   app.get("/api/student/me", (req, res) => {
     const user = requireLocalStudent(req, res);
     if (!user) return;
-    return res.json(publicProfile(user, { includePrivate: true }));
+    return res.json({
+      ...publicProfile(user, { includePrivate: true }),
+      has_avatar: studentHasAvatar(user),
+    });
   });
 
   app.get("/api/student/workspace", async (req, res) => {
@@ -1064,6 +1094,7 @@ export function mountStudentApiRoutes(app) {
     await persistStoreChanges(store, dirty, "workspace");
     return res.json({
       ...publicProfile(storedUser, { includePrivate: true }),
+      has_avatar: studentHasAvatar(storedUser),
       streak_days: streakFromDayKeys(activityKeys, storedUser.timezone_offset_minutes),
       login_days: storedUser.login_days || [],
       documents: docs.length,
@@ -1123,21 +1154,51 @@ export function mountStudentApiRoutes(app) {
     return res.json(settingsPayload(row));
   });
 
-  app.post("/api/student/settings/avatar", (req, res) => {
+  app.post("/api/student/settings/avatar", async (req, res) => {
     const user = requireLocalStudent(req, res);
     if (!user) return;
-    const store = readStore();
-    const row = store.users[user.email];
-    row.has_avatar = true;
-    row.avatar_url = null;
-    writeStore(store);
-    return res.json(settingsPayload(row));
+    try {
+      const upload = await readMultipartUpload(req);
+      const data = upload.file?.data;
+      if (!data?.length) return res.status(400).json({ detail: "Choose an image file to upload." });
+      if (data.length > AVATAR_MAX_BYTES) {
+        return res.status(400).json({ detail: "Profile image must be 5 MB or smaller." });
+      }
+      const mime = detectAvatarType(data);
+      if (!mime) return res.status(400).json({ detail: "Upload a PNG, JPEG, or WebP image." });
+      const store = readStore();
+      const row = store.users[user.email];
+      if (!row) return res.status(404).json({ detail: "User not found" });
+      const paths = avatarPaths(row.user_id);
+      fs.mkdirSync(avatarDir, { recursive: true });
+      fs.writeFileSync(paths.bin, data);
+      fs.writeFileSync(paths.meta, JSON.stringify({ content_type: mime }));
+      row.has_avatar = true;
+      row.avatar_url = "/api/student/settings/avatar";
+      writeStore(store);
+      return res.json(settingsPayload(row));
+    } catch (err) {
+      console.error("avatar upload failed", err.message);
+      return res.status(400).json({ detail: "Could not upload profile photo." });
+    }
   });
 
   app.get("/api/student/settings/avatar", (req, res) => {
     const user = requireLocalStudent(req, res);
     if (!user) return;
-    return res.status(404).json({ detail: "No avatar uploaded yet." });
+    const paths = avatarPaths(user.user_id);
+    if (!fs.existsSync(paths.bin)) return res.status(404).json({ detail: "No avatar uploaded yet." });
+    let mime = "image/png";
+    try {
+      if (fs.existsSync(paths.meta)) {
+        mime = JSON.parse(fs.readFileSync(paths.meta, "utf8")).content_type || mime;
+      }
+    } catch {
+      // Fall back to PNG when metadata is unreadable.
+    }
+    res.setHeader("Content-Type", mime);
+    res.setHeader("Cache-Control", "no-store");
+    return res.send(fs.readFileSync(paths.bin));
   });
 
   app.delete("/api/student/settings/avatar", (req, res) => {
@@ -1145,6 +1206,10 @@ export function mountStudentApiRoutes(app) {
     if (!user) return;
     const store = readStore();
     const row = store.users[user.email];
+    if (!row) return res.status(404).json({ detail: "User not found" });
+    const paths = avatarPaths(row.user_id);
+    if (fs.existsSync(paths.bin)) fs.unlinkSync(paths.bin);
+    if (fs.existsSync(paths.meta)) fs.unlinkSync(paths.meta);
     row.has_avatar = false;
     row.avatar_url = null;
     writeStore(store);
@@ -2259,6 +2324,17 @@ export function mountStudentApiRoutes(app) {
     const item = store.cases[req.params.caseId];
     if (!item || item.user_id !== user.user_id) return res.status(404).json({ detail: "Case not found" });
     return res.json(item);
+  });
+
+  app.delete("/api/student/cases/:caseId", (req, res) => {
+    const user = requireLocalStudent(req, res);
+    if (!user) return;
+    const store = ensurePlatformChannels(readStore());
+    const item = store.cases[req.params.caseId];
+    if (!item || item.user_id !== user.user_id) return res.status(404).json({ detail: "Case not found" });
+    delete store.cases[item.id];
+    writeStore(store);
+    return res.json({ deleted: true, id: item.id });
   });
 
   app.post("/api/student/cases/:caseId/history", (req, res) => {

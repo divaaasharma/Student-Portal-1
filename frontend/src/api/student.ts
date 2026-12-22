@@ -128,6 +128,7 @@ export async function uploadStudentAvatar(file: File): Promise<StudentSettingsDa
 export async function fetchStudentAvatarBlob(): Promise<Blob> {
   const response = await apiClient.get<Blob>("/api/student/settings/avatar", {
     responseType: "blob",
+    params: { t: Date.now() },
   });
   return response.data;
 }
@@ -613,6 +614,10 @@ export async function fetchStudentCase(caseId: string): Promise<StudentCaseDetai
     `/api/student/cases/${encodeURIComponent(caseId)}`,
   );
   return response.data;
+}
+
+export async function deleteStudentCase(caseId: string): Promise<void> {
+  await apiClient.delete(`/api/student/cases/${encodeURIComponent(caseId)}`);
 }
 
 export async function postStudentCaseHistory(caseId: string, prompt: string): Promise<StudentCaseTurn> {

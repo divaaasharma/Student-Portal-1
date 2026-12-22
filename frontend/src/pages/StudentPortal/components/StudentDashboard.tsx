@@ -5,8 +5,9 @@ import { fetchAllStudentDocuments, fetchStudentWorkspace, STUDENT_WORKSPACE_CHAN
 import { STUDENT_WORKSPACE_TITLE, type StudentLibraryDocument, type StudentWorkspace } from "../types";
 import { STUDENT_PATHS } from "../routes";
 import { useStudentSession } from "../session";
-import { formatBytes, initials } from "../ui/format";
+import { formatBytes } from "../ui/format";
 import { card } from "../ui/tokens";
+import StudentAvatar from "./StudentAvatar";
 
 const ACTIONS = [
   {
@@ -127,9 +128,12 @@ const StudentDashboard: React.FC = () => {
       <section className="overflow-hidden rounded-2xl bg-[linear-gradient(135deg,#0B1E3F,#1D63ED)] p-5 text-white shadow-[0_12px_30px_rgba(11,30,63,0.18)] sm:p-6">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="flex items-center gap-4">
-            <span className="flex h-16 w-16 items-center justify-center rounded-2xl bg-white/15 text-xl font-bold">
-              {initials(profile.full_name)}
-            </span>
+            <StudentAvatar
+              name={profile.full_name}
+              hasAvatar={profile.has_avatar}
+              className="flex h-16 w-16 items-center justify-center rounded-2xl bg-white/15 text-xl font-bold"
+              imageClassName="h-16 w-16 rounded-2xl object-cover"
+            />
             <div>
               <p className="text-xs font-semibold leading-5 text-blue-100">{STUDENT_WORKSPACE_TITLE}</p>
               <h2 className="mt-1 text-2xl font-semibold">{profile.full_name}</h2>

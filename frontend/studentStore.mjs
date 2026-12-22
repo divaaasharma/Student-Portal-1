@@ -215,6 +215,7 @@ export function publicProfile(user, { includePrivate = false } = {}) {
     interests: includePrivate || privacy.show_interests ? user.interests || [] : [],
     ...(includePrivate ? { privacy } : {}),
     is_faculty: false,
+    has_avatar: Boolean(user.has_avatar),
   };
 }
 
