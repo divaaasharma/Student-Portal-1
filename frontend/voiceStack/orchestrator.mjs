@@ -76,20 +76,11 @@ export async function handleOrchestratedTurn({
   ctx.streak_days = deps.streakDays ?? 0;
 
   const agentRegistry = createVoiceAgents(deps);
-  const docFirst =
-    ctx.activeFiles?.length || ctx.documents?.length
-      ? await agentRegistry.document(plan.resolved_utterance, ctx, plan)
-      : null;
-
-  let outputs = [];
-  if (docFirst) {
-    outputs = [{ agent: "tutor", text: docFirst }];
-  } else {
-    outputs = await runAgentsParallel(plan, ctx, plan.agents, agentRegistry);
-  }
+  const outputs = await runAgentsParallel(plan, ctx, plan.agents, agentRegistry);
+  const documentOutput = outputs.find((row) => row.agent === "document");
 
   let sourceMatches = [...outputs.map((row) => row.text).join("\n").matchAll(/\[(\d+)\]\s+([^:\n]+):\s+(https?:\/\/\S+)/g)];
-  if (!sourceMatches.length && !docFirst && plan.agents.some((name) => name === "tutor" || name === "drug")) {
+  if (!sourceMatches.length && !documentOutput && plan.agents.some((name) => name === "tutor" || name === "drug")) {
     try {
       const evidence = await deps.buildResearchBrief(plan.topic || plan.resolved_utterance, "synthesis");
       const sourceLines = (evidence?.brief?.sources || []).slice(0, 3)
@@ -101,8 +92,17 @@ export async function handleOrchestratedTurn({
     }
   }
 
-  const citations = docFirst
-    ? [{ title: ctx.activeFiles?.[0] || ctx.documents?.[0]?.title || "Uploaded study material", url: null }]
+  const citations = documentOutput
+    ? [
+        {
+          title:
+            documentOutput.materialTitle ||
+            ctx.activeFiles?.[0] ||
+            ctx.documents?.[0]?.title ||
+            "Uploaded study material",
+          url: null,
+        },
+      ]
     : sourceMatches.slice(0, 3).map((match) => ({ title: match[2].trim(), url: match[3].trim() }));
   outputs = outputs.map((row) => ({ ...row, text: row.text.replace(/\n\nSources:\n[\s\S]*$/i, "").trim() }));
 

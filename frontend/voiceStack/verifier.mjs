@@ -16,6 +16,9 @@ export function verifyAgentOutputs(outputs, plan) {
     if (row.agent === "research" && !text.toLowerCase().includes("pubmed")) {
       text += " Cross-check key facts in PubMed or your syllabus.";
     }
+    if (row.agent === "document" && !text.toLowerCase().includes("uploaded")) {
+      text += " This answer is limited to your uploaded study material.";
+    }
     verified.push({ ...row, text });
   }
   return { verified, metrics: { claims_checked: verified.length, abstain: false } };

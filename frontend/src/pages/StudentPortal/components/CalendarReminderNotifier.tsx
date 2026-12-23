@@ -1,4 +1,6 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+
+const STREAK_BANNER_MS = 2 * 60 * 1000;
 import { fetchResearchCompanion, fetchStudentWorkspace } from "../../../api/student";
 import { useStudentSession } from "../session";
 import { isReminderDue, markReminderNotified, wasReminderNotified } from "./calendarNotify";
@@ -14,6 +16,20 @@ const CalendarReminderNotifier: React.FC = () => {
   const { profile } = useStudentSession();
   const [alert, setAlert] = useState<DueEvent | null>(null);
   const [streakMessage, setStreakMessage] = useState<string | null>(null);
+  const streakDismissedRef = useRef(false);
+
+  const dismissStreak = () => {
+    streakDismissedRef.current = true;
+    setStreakMessage(null);
+  };
+
+  useEffect(() => {
+    if (!streakMessage || streakDismissedRef.current) return;
+    const timer = window.setTimeout(() => {
+      if (!streakDismissedRef.current) setStreakMessage(null);
+    }, STREAK_BANNER_MS);
+    return () => window.clearTimeout(timer);
+  }, [streakMessage]);
 
   useEffect(() => {
     if (!profile) return;
@@ -26,6 +42,7 @@ const CalendarReminderNotifier: React.FC = () => {
     }
     fetchStudentWorkspace()
       .then((workspace) => {
+        streakDismissedRef.current = false;
         const count = workspace.streak_days;
         setStreakMessage(
           count > 1
@@ -91,8 +108,8 @@ const CalendarReminderNotifier: React.FC = () => {
         {alert ? `Reminder: ${alert.title} · ${when}${alert.detail ? ` · ${alert.detail}` : ""}` : streakMessage}
       </span>
       {streakMessage && !alert && (
-        <button type="button" className="shrink-0 rounded px-2 py-1 hover:bg-white/15" onClick={() => setStreakMessage(null)} aria-label="Dismiss streak notification">
-          Dismiss
+        <button type="button" className="shrink-0 rounded px-2 py-1 hover:bg-white/15" onClick={dismissStreak} aria-label="Dismiss streak notification">
+          OK
         </button>
       )}
     </div>

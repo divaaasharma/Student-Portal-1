@@ -308,14 +308,42 @@ function communityDirectory(store, user) {
 }
 
 const AVATAR_MAX_BYTES = 5 * 1024 * 1024;
-const avatarDir = path.join(process.env.STUDENT_DATA_DIR || path.join(process.cwd(), ".data"), "avatars");
+let avatarRootCache = null;
+
+function resolveAvatarRoot() {
+  if (avatarRootCache) return avatarRootCache;
+  const candidates = [
+    process.env.STUDENT_DATA_DIR ? path.join(process.env.STUDENT_DATA_DIR, "avatars") : null,
+    path.join(process.cwd(), ".data", "avatars"),
+    path.join("/tmp", "dkai-avatars"),
+  ].filter(Boolean);
+  let lastErr = null;
+  for (const candidate of candidates) {
+    try {
+      fs.mkdirSync(candidate, { recursive: true });
+      fs.accessSync(candidate, fs.constants.W_OK);
+      avatarRootCache = candidate;
+      return candidate;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error("No writable avatar directory.");
+}
 
 function avatarPaths(userId) {
   const id = String(userId || "").replace(/[^a-zA-Z0-9_-]/g, "");
+  const root = resolveAvatarRoot();
   return {
-    bin: path.join(avatarDir, `${id}.bin`),
-    meta: path.join(avatarDir, `${id}.json`),
+    bin: path.join(root, `${id}.bin`),
+    meta: path.join(root, `${id}.json`),
   };
+}
+
+function userRow(store, user) {
+  if (!store?.users || !user) return null;
+  if (user.email && store.users[user.email]) return store.users[user.email];
+  return Object.values(store.users).find((row) => row.user_id === user.user_id) || null;
 }
 
 function detectAvatarType(data) {
@@ -1166,16 +1194,16 @@ export function mountStudentApiRoutes(app) {
       }
       const mime = detectAvatarType(data);
       if (!mime) return res.status(400).json({ detail: "Upload a PNG, JPEG, or WebP image." });
-      const store = readStore();
-      const row = store.users[user.email];
+      const store = await storeForRequest();
+      const row = userRow(store, user);
       if (!row) return res.status(404).json({ detail: "User not found" });
       const paths = avatarPaths(row.user_id);
-      fs.mkdirSync(avatarDir, { recursive: true });
       fs.writeFileSync(paths.bin, data);
       fs.writeFileSync(paths.meta, JSON.stringify({ content_type: mime }));
       row.has_avatar = true;
       row.avatar_url = "/api/student/settings/avatar";
       writeStore(store);
+      await flushStore();
       return res.json(settingsPayload(row));
     } catch (err) {
       console.error("avatar upload failed", err.message);
