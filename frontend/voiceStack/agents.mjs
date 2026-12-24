@@ -1,5 +1,7 @@
 /** Specialist agents — each returns plain text (composer turns it into spoken script). */
 
+import { drugFactsViaMcp, mcpToolsEnabled } from "../mcp/mcpClient.mjs";
+
 function pickStudyMaterial(store, userId, activeFiles = []) {
   const names = new Set(
     (Array.isArray(activeFiles) ? activeFiles : [])
@@ -34,10 +36,12 @@ function pickStudyMaterial(store, userId, activeFiles = []) {
 
 export function createVoiceAgents(deps) {
   const { llmReply, buildResearchBrief, groundedAnswer, readStore, ensurePlatformChannels } = deps;
+  const mcpDrugFacts = deps.mcpDrugFacts || drugFactsViaMcp;
+  const mcpEnabled = deps.mcpEnabled || mcpToolsEnabled;
 
   return {
     async tutor(utterance, ctx) {
-      const text = await llmReply(utterance, ctx.user, ctx.language, ctx.activeFiles);
+      const text = await llmReply(utterance, ctx.user, ctx.language, ctx.activeFiles, ctx.conversationContext);
       return text || "I could not generate a tutor answer. Try rephrasing your question.";
     },
 
@@ -70,15 +74,43 @@ export function createVoiceAgents(deps) {
     },
 
     async drug(utterance, ctx) {
-      return (
-        (await llmReply(
-          `${utterance}\n\nAnswer with mechanism, indications, key contraindications, and always say to verify with official formularies — not prescribing advice.`,
+      let toolContext = "";
+      let mcpUsed = false;
+      let citations = [];
+      const drugGuess =
+        utterance.match(/\b(?:about|for)\s+([a-z0-9][a-z0-9\-]{1,40})/i)?.[1]?.trim() ||
+        utterance.match(/\b(metformin|lisinopril|aspirin|amoxicillin|atorvastatin|amlodipine|omeprazole|warfarin|heparin|insulin|[a-z]+(?:mab|nib|olol|pril|sartan|statin|mycin|cillin))\b/i)?.[1];
+      if (mcpEnabled() && drugGuess) {
+        try {
+          const facts = await mcpDrugFacts(drugGuess);
+          const fdaHit = facts.openfda?.hits?.[0];
+          const rx = facts.rxnorm?.concepts?.[0];
+          const chunks = [];
+          if (rx?.name) chunks.push(`RxNorm: ${rx.name} (RxCUI ${rx.rxcui})`);
+          if (fdaHit?.indications) chunks.push(`FDA label indications (excerpt): ${fdaHit.indications.slice(0, 600)}`);
+          if (fdaHit?.warnings) chunks.push(`FDA warnings (excerpt): ${fdaHit.warnings.slice(0, 400)}`);
+          if (chunks.length) {
+            mcpUsed = true;
+            toolContext = `\n\nRetrieved via MCP (openFDA + RxNorm):\n${chunks.join("\n")}`;
+            citations = [
+              ...(rx?.rxcui ? [{ title: `RxNorm: ${rx.name}`, url: `https://rxnav.nlm.nih.gov/REST/rxcui/${rx.rxcui}/allrelated.json` }] : []),
+              ...(fdaHit ? [{ title: `openFDA label: ${fdaHit.brand || drugGuess}`, url: `https://api.fda.gov/drug/label.json?search=openfda.generic_name:${encodeURIComponent(drugGuess)}` }] : []),
+            ];
+          }
+        } catch (err) {
+          console.error("drug mcp tools failed", err.message);
+        }
+      }
+      const text = await llmReply(
+          `${utterance}${toolContext}\n\nAnswer with mechanism, indications, key contraindications, and always say to verify with official formularies — not prescribing advice.`,
           ctx.user,
           ctx.language,
           [],
-        )) ||
-        "Drug information needs a specific name. Ask about a drug and I'll summarize educational pharmacology."
-      );
+        );
+      const fallback = toolContext
+        ? `${toolContext.trim()}\n\nEducational information only. Verify with an official formulary; this is not prescribing advice.`
+        : "Drug information needs a specific name, or MCP could not retrieve a matching openFDA/RxNorm record.";
+      return { text: text || fallback, mcpUsed, citations };
     },
 
     async research(utterance, ctx) {
@@ -166,7 +198,9 @@ export async function runAgentsParallel(plan, ctx, agentNames, agentRegistry) {
       const raw = await agentRegistry[name](plan.resolved_utterance, { ...ctx, topic: plan.topic }, plan);
       const text = typeof raw === "string" ? raw : String(raw?.text || "").trim();
       const materialTitle = typeof raw === "object" && raw?.materialTitle ? raw.materialTitle : undefined;
-      return { agent: name, text: text.trim(), materialTitle };
+      const mcpUsed = Boolean(typeof raw === "object" && raw?.mcpUsed);
+      const citations = typeof raw === "object" && Array.isArray(raw?.citations) ? raw.citations : [];
+      return { agent: name, text: text.trim(), materialTitle, mcpUsed, citations };
     }),
   );
   return results.filter((row) => row.text);

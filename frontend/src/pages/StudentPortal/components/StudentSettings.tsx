@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { Ban, Camera, Plus, ShieldCheck, Trash2, X } from "lucide-react";
 import {
   deleteStudentAvatar,
+  clearStudentAvaMemories,
   fetchBlockedUsers,
   fetchStudentAvatarBlob,
   fetchStudentSettings,
@@ -10,7 +11,7 @@ import {
   uploadStudentAvatar,
 } from "../../../api/student";
 import { useStudentSession } from "../session";
-import type { StudentBlockedUser, StudentPrivacySettings, StudentSettingsData } from "../types";
+import type { StudentAvaMemorySettings, StudentBlockedUser, StudentPrivacySettings, StudentSettingsData } from "../types";
 import { initials } from "../ui/format";
 import { card } from "../ui/tokens";
 
@@ -47,6 +48,12 @@ const DEFAULT_PRIVACY: StudentPrivacySettings = {
   show_interests: true,
   allow_direct_messages: true,
 };
+const DEFAULT_AVA_MEMORY: StudentAvaMemorySettings = {
+  enabled: true,
+  activity_enabled: true,
+  auto_extract: false,
+  extraction_ready: false,
+};
 
 function apiDetail(err: unknown, fallback: string): string {
   const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
@@ -64,6 +71,7 @@ const StudentSettings: React.FC = () => {
   const [interests, setInterests] = useState<string[]>([]);
   const [newInterest, setNewInterest] = useState("");
   const [privacy, setPrivacy] = useState<StudentPrivacySettings>(DEFAULT_PRIVACY);
+  const [avaMemory, setAvaMemory] = useState<StudentAvaMemorySettings>(DEFAULT_AVA_MEMORY);
   const [avatarSrc, setAvatarSrc] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [avatarBusy, setAvatarBusy] = useState(false);
@@ -111,6 +119,7 @@ const StudentSettings: React.FC = () => {
         setPhone(data.phone_e164 ?? "");
         setInterests(data.interests ?? []);
         setPrivacy(data.privacy ?? DEFAULT_PRIVACY);
+        setAvaMemory(data.ava_memory ?? DEFAULT_AVA_MEMORY);
         void loadAvatar(data.has_avatar);
       })
       .catch(() => {
@@ -170,6 +179,7 @@ const StudentSettings: React.FC = () => {
     setPhone(data.phone_e164 ?? "");
     setInterests(data.interests ?? []);
     setPrivacy(data.privacy ?? DEFAULT_PRIVACY);
+    setAvaMemory(data.ava_memory ?? DEFAULT_AVA_MEMORY);
     await refreshProfile();
   };
 
@@ -241,6 +251,25 @@ const StudentSettings: React.FC = () => {
     } catch (err) {
       setPrivacy(previous);
       setPrivacyError(apiDetail(err, "Could not update privacy setting."));
+    } finally {
+      setPrivacyBusy(null);
+    }
+  };
+
+  const toggleAvaMemory = async (key: "enabled" | "activity_enabled" | "auto_extract") => {
+    if (privacyBusy) return;
+    const previous = avaMemory;
+    const next = { ...avaMemory, [key]: !avaMemory[key] };
+    setAvaMemory(next);
+    setPrivacyBusy(`ava-${key}`);
+    setPrivacyError(null);
+    try {
+      const updated = await updateStudentSettings({ ava_memory: next });
+      setSettings(updated);
+      setAvaMemory(updated.ava_memory ?? next);
+    } catch (err) {
+      setAvaMemory(previous);
+      setPrivacyError(apiDetail(err, "Could not update AVA memory setting."));
     } finally {
       setPrivacyBusy(null);
     }
@@ -452,6 +481,56 @@ const StudentSettings: React.FC = () => {
             >
               <Plus size={15} />
               <span>Add</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <section className={`${card} p-5 sm:p-6`}>
+        <div className="flex items-start gap-3">
+          <span className="rounded-xl bg-[var(--sp-action-soft)] p-2 text-[var(--sp-action)]">
+            <ShieldCheck size={18} />
+          </span>
+          <div className="min-w-0 flex-1">
+            <h2 className="text-base font-semibold text-[var(--sp-ink)]">AVA memory</h2>
+            <p className="mt-1 text-sm leading-6 text-[var(--sp-ink-soft)]">
+              Conversation turns remain saved for chat history. These controls decide whether AVA recalls long-term memories and learning activity when answering.
+            </p>
+            <div className="mt-4 divide-y divide-[var(--sp-line)] rounded-xl border border-[var(--sp-line)] bg-[var(--sp-bg)]">
+              {[
+                { key: "enabled" as const, label: "Use long-term memory", hint: "Recall explicit preferences, goals, and facts across chats." },
+                { key: "activity_enabled" as const, label: "Use study activity", hint: "Learn from quizzes, cases, research, documents, and anatomy activity." },
+                { key: "auto_extract" as const, label: "Automatic memory extraction", hint: avaMemory.extraction_ready ? "Save evaluated goals and preferences automatically." : "Unavailable until the extraction accuracy evaluation passes." },
+              ].map((item) => {
+                const enabled = avaMemory[item.key];
+                const disabled = privacyBusy === `ava-${item.key}` || (item.key === "auto_extract" && !avaMemory.extraction_ready);
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    role="switch"
+                    aria-checked={enabled}
+                    disabled={disabled}
+                    onClick={() => void toggleAvaMemory(item.key)}
+                    className="flex w-full items-center justify-between gap-4 px-4 py-3 text-left hover:bg-[var(--sp-surface)] disabled:opacity-60"
+                  >
+                    <div>
+                      <p className="text-sm font-semibold text-[var(--sp-ink)]">{item.label}</p>
+                      <p className="text-xs text-[var(--sp-ink-soft)]">{item.hint}</p>
+                    </div>
+                    <span className={`inline-flex h-6 w-11 shrink-0 items-center rounded-full p-0.5 ${enabled ? "bg-[var(--sp-action)]" : "bg-gray-300 dark:bg-gray-700"}`}>
+                      <span className={`h-5 w-5 rounded-full bg-white shadow transition-transform ${enabled ? "translate-x-5" : "translate-x-0"}`} />
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              onClick={() => void clearStudentAvaMemories().then((count) => setNotice(`Cleared ${count} saved AVA memor${count === 1 ? "y" : "ies"}.`)).catch((err) => setPrivacyError(apiDetail(err, "Could not clear AVA memories.")))}
+              className="mt-3 rounded-xl border border-red-200 px-3 py-2 text-sm font-semibold text-red-700 hover:bg-red-50"
+            >
+              Clear saved AVA memories
             </button>
           </div>
         </div>

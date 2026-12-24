@@ -18,6 +18,7 @@ Rules:
 Return only JSON.`;
 
 const ALLOWED_AGENTS = new Set(["tutor", "quiz", "revision", "drug", "research", "case", "planner", "document"]);
+const DRUG_QUERY = /\b(drug|dose|interaction|fda|rxnorm|pharmacology|metformin|lisinopril|aspirin|amoxicillin|atorvastatin|amlodipine|omeprazole|warfarin|heparin|insulin)\b|\b\w+(?:mab|nib|olol|pril|sartan|statin|mycin|cillin)\b/i;
 
 function studentHasStudyMaterial(brief) {
   return Boolean(brief?.active_files?.length || brief?.documents?.length || brief?.lecture_notes?.length);
@@ -36,6 +37,7 @@ export function attachDocumentAgent(plan, brief) {
 function finalizePlan(plan, utterance, brief) {
   plan.agents = plan.agents.map((a) => String(a).toLowerCase()).filter((name) => ALLOWED_AGENTS.has(name));
   if (!plan.agents.length) plan.agents = ["tutor"];
+  if (DRUG_QUERY.test(utterance) && !plan.agents.includes("drug")) plan.agents = ["drug", ...plan.agents.filter((name) => name !== "tutor")];
   plan.resolved_utterance = String(plan.resolved_utterance || utterance).trim() || utterance;
   plan.topic = String(plan.topic || plan.resolved_utterance).slice(0, 120);
   plan.token_budget = Math.min(1200, Math.max(200, Number(plan.token_budget) || 600));
@@ -51,7 +53,7 @@ const FALLBACK_PLAN = (utterance, brief = {}) => {
   else if (/\b(daily briefing|drug updates?|morning briefing)\b/.test(u)) agents.splice(0, 1, "research", "drug");
   else if (/\b(due cards?|spaced repetition|review weak)\b/.test(u)) agents[0] = "revision";
   else if (/\b(revis|flashcard)\b/.test(u)) agents[0] = "revision";
-  else if (/\b(drug|dose|interaction|fda)\b/.test(u)) agents[0] = "drug";
+  else if (DRUG_QUERY.test(u)) agents[0] = "drug";
   else if (/\b(research|paper|pubmed|evidence|what'?s new)\b/.test(u)) agents[0] = "research";
   else if (/\b(case|patient|diagnos)\b/.test(u)) agents[0] = "case";
   else if (/\b(plan|calendar|streak|schedule)\b/.test(u)) agents[0] = "planner";

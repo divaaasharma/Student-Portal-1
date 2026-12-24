@@ -1,8 +1,11 @@
 /**
  * Evidence-based medical search for the Student Portal.
- * Prefer PubMed (NCBI E-utilities, no key). Optionally enrich with Tavily
- * and OpenAI grounding when those keys are present on Render.
+ * PubMed via MCP stdio subprocess when STUDENT_MCP_TOOLS is enabled, else direct E-utilities.
+ * Optionally enrich with Tavily and OpenAI grounding when keys are present.
  */
+
+import { searchPubMed } from "./pubmedFetch.mjs";
+import { mcpToolsEnabled, searchPubMedViaMcp } from "./mcp/mcpClient.mjs";
 
 const MAX_ANSWERS = 8;
 const MAX_QUERY_CHARS = 1000;
@@ -57,106 +60,17 @@ function hostAllowed(url) {
 const RESEARCH_DISCLAIMER =
   "Educational study aid only. Claims are kept only when their citation was retrieved from PubMed or another medical source. This is not a diagnosis or clinical advice.";
 
-function mailtoTool() {
-  return (process.env.NCBI_EMAIL || process.env.OPENALEX_MAILTO || "student-portal@dkaitech.com").trim();
-}
-
-function ncbiCommon() {
-  const key = String(process.env.NCBI_API_KEY || "").trim();
-  const base = `tool=dkai_student_portal&email=${encodeURIComponent(mailtoTool())}`;
-  return key ? `${base}&api_key=${encodeURIComponent(key)}` : base;
-}
-
-function decodeXmlText(value) {
-  return String(value || "")
-    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&amp;/g, "&")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-async function attachPubMedAbstracts(sources) {
-  const ids = sources.map((source) => source.pmid).filter(Boolean);
-  if (!ids.length) return sources;
-  const url =
-    `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pubmed&retmode=xml&id=${ids.join(",")}&${ncbiCommon()}`;
-  const response = await fetch(url, { headers: { accept: "application/xml" } });
-  if (!response.ok) return sources;
-  const xml = await response.text();
-  const abstracts = new Map();
-  for (const chunk of xml.split(/<PubmedArticle[\s>]/)) {
-    const pmid = chunk.match(/<PMID[^>]*>(\d+)<\/PMID>/)?.[1];
-    if (!pmid) continue;
-    const block = chunk.match(/<Abstract>([\s\S]*?)<\/Abstract>/)?.[1] || "";
-    const text = [...block.matchAll(/<AbstractText([^>]*)>([\s\S]*?)<\/AbstractText>/g)]
-      .map((match) => {
-        const label = match[1].match(/Label="([^"]+)"/)?.[1];
-        const body = decodeXmlText(match[2]);
-        if (!body) return "";
-        return label ? `${label}: ${body}` : body;
-      })
-      .filter(Boolean)
-      .join(" ");
-    if (text) abstracts.set(pmid, text.slice(0, 2000));
+async function fetchPubMedSources(query) {
+  if (mcpToolsEnabled()) {
+    try {
+      const viaMcp = await searchPubMedViaMcp(query, MAX_ANSWERS);
+      if (viaMcp.length) return { sources: viaMcp, via: "mcp" };
+    } catch (err) {
+      console.error("pubmed mcp tool failed, falling back to direct E-utilities", err.message);
+    }
   }
-  return sources.map((source) => {
-    const abstract = source.pmid ? abstracts.get(String(source.pmid)) : "";
-    return abstract ? { ...source, content: abstract } : source;
-  });
-}
-
-async function searchPubMed(query) {
-  const common = ncbiCommon();
-  const searchUrl =
-    `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&retmode=json&retmax=${MAX_ANSWERS}&sort=relevance&term=${encodeURIComponent(query)}&${common}`;
-  const searchRes = await fetch(searchUrl, { headers: { accept: "application/json" } });
-  if (!searchRes.ok) throw new Error(`PubMed search HTTP ${searchRes.status}`);
-  const searchJson = await searchRes.json();
-  const ids = searchJson?.esearchresult?.idlist || [];
-  if (!ids.length) return [];
-
-  const summaryUrl =
-    `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?db=pubmed&retmode=json&id=${ids.join(",")}&${common}`;
-  const summaryRes = await fetch(summaryUrl, { headers: { accept: "application/json" } });
-  if (!summaryRes.ok) throw new Error(`PubMed summary HTTP ${summaryRes.status}`);
-  const summaryJson = await summaryRes.json();
-  const result = summaryJson?.result || {};
-  const sources = [];
-  for (const pmid of ids) {
-    const row = result[pmid];
-    if (!row || typeof row !== "object") continue;
-    const title = String(row.title || "").replace(/\s+/g, " ").trim() || `PubMed ${pmid}`;
-    const journal = String(row.fulljournalname || row.source || "").trim();
-    const published = String(row.pubdate || row.epubdate || "").trim() || null;
-    const authors = Array.isArray(row.authors)
-      ? row.authors
-          .slice(0, 3)
-          .map((a) => a.name)
-          .filter(Boolean)
-          .join(", ")
-      : "";
-    const content = [authors && `Authors: ${authors}`, journal && `Journal: ${journal}`, published && `Published: ${published}`]
-      .filter(Boolean)
-      .join(". ");
-    sources.push({
-      title,
-      url: `https://pubmed.ncbi.nlm.nih.gov/${pmid}/`,
-      content,
-      published,
-      pmid: String(pmid),
-    });
-  }
-  try {
-    return await attachPubMedAbstracts(sources);
-  } catch (err) {
-    console.error("pubmed abstract fetch failed", err.message);
-    return sources;
-  }
+  const sources = await searchPubMed(query, { maxResults: MAX_ANSWERS });
+  return { sources, via: "direct" };
 }
 
 async function searchTavily(query) {
@@ -529,10 +443,13 @@ async function draftGroundedBrief(mode, query, sources) {
 
 async function retrieveMedicalSources(query) {
   let pubmed = [];
+  let pubmedVia = "none";
   let tavily = [];
   let pubmedFailed = false;
   try {
-    pubmed = await searchPubMed(query);
+    const row = await fetchPubMedSources(query);
+    pubmed = row.sources;
+    pubmedVia = row.via;
   } catch (err) {
     pubmedFailed = true;
     console.error("pubmed search failed", err.message);
@@ -546,6 +463,7 @@ async function retrieveMedicalSources(query) {
     sources: mergeSources(pubmed, tavily),
     pubmedCount: pubmed.length,
     pubmedFailed,
+    pubmedVia,
   };
 }
 
@@ -584,13 +502,14 @@ export async function buildResearchBrief(rawQuery, rawMode) {
   const title = drafted?.title || query.slice(0, 180);
   const pubmedCount = retrieved.sources.filter((source) => /pubmed\.ncbi\.nlm\.nih\.gov/i.test(source.url)).length;
   const sourceLabel = `${retrieved.sources.length} retrieved source${retrieved.sources.length === 1 ? "" : "s"}`;
+  const mcpNote = retrieved.pubmedVia === "mcp" ? " PubMed via MCP." : "";
   return {
     accepted: true,
     notice: drafted
-      ? `Cited brief from ${sourceLabel} (${pubmedCount} PubMed).`
+      ? `Cited brief from ${sourceLabel} (${pubmedCount} PubMed).${mcpNote}`
       : pubmedCount > 0
-        ? `PubMed returned ${pubmedCount} paper${pubmedCount === 1 ? "" : "s"}. Claims quote the retrieved records.`
-        : `Retrieved ${sourceLabel}. Claims quote the retrieved records.`,
+        ? `PubMed returned ${pubmedCount} paper${pubmedCount === 1 ? "" : "s"}. Claims quote the retrieved records.${mcpNote}`
+        : `Retrieved ${sourceLabel}. Claims quote the retrieved records.${mcpNote}`,
     query,
     mode,
     brief: {

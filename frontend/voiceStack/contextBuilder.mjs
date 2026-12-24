@@ -1,13 +1,13 @@
 /** Build StudentContext-style brief from the JSON portal store (no Postgres required). */
 
-export function buildVoiceContext(store, user, utterance, { language = "en", activeFiles = [] } = {}) {
+export function buildVoiceContext(store, user, utterance, { language = "en", activeFiles = [], conversationContext = null, learningState = null } = {}) {
   const docs = Object.values(store.documents || {}).filter((d) => d.user_id === user.user_id);
   const notes = Object.values(store.lecture_notes || {}).filter((n) => n.user_id === user.user_id);
   const decks = Object.values(store.study_decks || {}).filter((d) => d.user_id === user.user_id);
   const cases = Object.values(store.cases || {}).filter((c) => c.user_id === user.user_id);
   const pins = (store.message_pins?.[user.user_id] || []).length;
   const interests = user.interests || [];
-  const learning = store.voice_learning?.[user.user_id] || {};
+  const learning = learningState || store.ava_learning?.[user.user_id] || store.voice_learning?.[user.user_id] || {};
   const weakTopics = Object.entries(learning.topics || {})
     .sort((a, b) => (a[1]?.mastery || 0) - (b[1]?.mastery || 0))
     .map(([topic]) => topic)
@@ -35,6 +35,11 @@ export function buildVoiceContext(store, user, utterance, { language = "en", act
     weak_topics: weakTopics,
     days_to_exam: null,
     verbosity: "brief",
+    conversationContext,
+    conversation_summary: conversationContext?.summary || "",
+    recent_turns: conversationContext?.recentTurns || [],
+    memories: conversationContext?.memories || [],
+    activities: conversationContext?.activities || [],
   };
 }
 
@@ -52,6 +57,10 @@ export function routerBrief(ctx) {
     recent_research: ctx.recent_research,
     weak_topics: ctx.weak_topics,
     utterance: ctx.utterance,
+    conversation_summary: ctx.conversation_summary,
+    recent_turns: ctx.recent_turns.slice(-6),
+    memories: ctx.memories.slice(0, 6).map((row) => ({ kind: row.kind, subject: row.subject, value: row.content?.value })),
+    activities: ctx.activities.slice(0, 6).map((row) => ({ source: row.source, event_type: row.event_type, topic: row.topic_text })),
   };
 }
 
