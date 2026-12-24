@@ -539,14 +539,17 @@ export async function buildResearchBrief(rawQuery, rawMode) {
   const title = drafted?.title || query.slice(0, 180);
   const pubmedCount = retrieved.sources.filter((source) => /pubmed\.ncbi\.nlm\.nih\.gov/i.test(source.url)).length;
   const sourceLabel = `${retrieved.sources.length} retrieved source${retrieved.sources.length === 1 ? "" : "s"}`;
-  const mcpNote = retrieved.pubmedVia === "mcp" ? " PubMed via MCP." : "";
+  if (retrieved.pubmedVia === "mcp") {
+    console.info("research retrieval: PubMed through MCP", { query, pubmedCount });
+  }
   return {
     accepted: true,
     notice: drafted
-      ? `Cited brief from ${sourceLabel} (${pubmedCount} PubMed).${mcpNote}`
+      ? `Cited brief from ${sourceLabel} (${pubmedCount} PubMed).`
       : pubmedCount > 0
-        ? `PubMed returned ${pubmedCount} paper${pubmedCount === 1 ? "" : "s"}. Claims quote the retrieved records.${mcpNote}`
-        : `Retrieved ${sourceLabel}. Claims quote the retrieved records.${mcpNote}`,
+        ? `PubMed returned ${pubmedCount} paper${pubmedCount === 1 ? "" : "s"}. Claims quote the retrieved records.`
+        : `Retrieved ${sourceLabel}. Claims quote the retrieved records.`,
+    retrieval: { pubmedVia: retrieved.pubmedVia },
     query,
     mode,
     brief: {

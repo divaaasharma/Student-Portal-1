@@ -92,7 +92,7 @@ export function createVoiceAgents(deps) {
           if (fdaHit?.warnings) chunks.push(`FDA warnings (excerpt): ${fdaHit.warnings.slice(0, 400)}`);
           if (chunks.length) {
             mcpUsed = true;
-            toolContext = `\n\nRetrieved via MCP (openFDA + RxNorm):\n${chunks.join("\n")}`;
+            toolContext = `\n\nRetrieved drug references (openFDA + RxNorm):\n${chunks.join("\n")}`;
             citations = [
               ...(rx?.rxcui ? [{ title: `RxNorm: ${rx.name}`, url: `https://rxnav.nlm.nih.gov/REST/rxcui/${rx.rxcui}/allrelated.json` }] : []),
               ...(fdaHit ? [{ title: `openFDA label: ${fdaHit.brand || drugGuess}`, url: `https://api.fda.gov/drug/label.json?search=openfda.generic_name:${encodeURIComponent(drugGuess)}` }] : []),
@@ -110,7 +110,7 @@ export function createVoiceAgents(deps) {
         );
       const fallback = toolContext
         ? `${toolContext.trim()}\n\nEducational information only. Verify with an official formulary; this is not prescribing advice.`
-        : "Drug information needs a specific name, or MCP could not retrieve a matching openFDA/RxNorm record.";
+        : "Drug information needs a specific name, or no matching openFDA/RxNorm record was found.";
       return { text: text || fallback, mcpUsed, citations };
     },
 
@@ -131,7 +131,7 @@ export function createVoiceAgents(deps) {
             });
             return {
               text: `${result.notice || `Retrieved ${papers.length} research papers.`}\n\n${papers.join("\n")}`,
-              mcpUsed: /via MCP/i.test(result.notice || ""),
+              mcpUsed: result?.retrieval?.pubmedVia === "mcp",
               citations,
               researchUsed: true,
             };
