@@ -5,8 +5,8 @@ import { verifyAgentOutputs } from "./verifier.mjs";
 import { composeSpokenScript } from "./composer.mjs";
 
 export function voiceOrchestratorEnabled() {
-  const flag = (process.env.STUDENT_VOICE_ORCHESTRATOR || "").trim().toLowerCase();
-  return flag === "1" || flag === "true" || flag === "yes";
+  const flag = (process.env.STUDENT_VOICE_ORCHESTRATOR ?? "true").trim().toLowerCase();
+  return flag !== "0" && flag !== "false" && flag !== "no" && flag !== "off";
 }
 
 function legacyLearningState(store, userId) {
@@ -55,6 +55,20 @@ export async function handleOrchestratedTurn({
     ? await deps.loadAvaLearning(user.user_id)
     : legacyLearningState(store, user.user_id);
   const ctx = buildVoiceContext(store, user, utterance, { language, activeFiles, conversationContext, learningState: learning });
+  if (/\b(?:what are my interests|my interests|what do i study|what is my profile|who am i)\b/i.test(utterance)) {
+    const interests = (user.interests || []).map((item) => String(item).trim()).filter(Boolean);
+    const profile = /\b(?:what is my profile|who am i)\b/i.test(utterance)
+      ? `You are ${user.full_name || "a student"}${user.course_year ? `, ${user.course_year}` : ""}${user.institution ? ` at ${user.institution}` : ""}. `
+      : "";
+    return {
+      text: `${profile}${interests.length ? `Your saved academic interests are: ${interests.join(", ")}.` : "You have not saved any academic interests yet."}`,
+      citations: [],
+      tools_used: ["orchestrator", "student-profile"],
+      metrics: { claims_checked: 1, abstain: false },
+      agents: [],
+      learning: { weak_topics: [] },
+    };
+  }
   const looksLikeCommand = /\b(quiz|test me|revise|flashcard|briefing|explain|what|why|how|stop|cancel)\b/i.test(utterance);
   if (learning.active_quiz && !looksLikeCommand) {
     const active = learning.active_quiz;
@@ -80,7 +94,7 @@ export async function handleOrchestratedTurn({
   ctx.streak_days = deps.streakDays ?? 0;
 
   const agentRegistry = createVoiceAgents(deps);
-  const outputs = await runAgentsParallel(plan, ctx, plan.agents, agentRegistry);
+  let outputs = await runAgentsParallel(plan, ctx, plan.agents, agentRegistry);
   const documentOutput = outputs.find((row) => row.agent === "document");
   const mcpOutputs = outputs.filter((row) => row.mcpUsed);
 
@@ -97,8 +111,9 @@ export async function handleOrchestratedTurn({
     }
   }
 
-  const citations = mcpOutputs.length
-    ? mcpOutputs.flatMap((row) => row.citations || []).slice(0, 4)
+  const outputCitations = outputs.flatMap((row) => row.citations || []);
+  const citations = outputCitations.length
+    ? outputCitations.slice(0, 5)
     : documentOutput
     ? [
         {
@@ -128,7 +143,9 @@ export async function handleOrchestratedTurn({
       "orchestrator",
       "router",
       ...verified.map((v) => v.agent),
-      ...(mcpOutputs.length ? ["mcp", "openfda", "rxnorm"] : []),
+      ...(mcpOutputs.length ? ["mcp"] : []),
+      ...(mcpOutputs.some((row) => row.agent === "research") ? ["pubmed"] : []),
+      ...(mcpOutputs.some((row) => row.agent === "drug") ? ["openfda", "rxnorm"] : []),
       "composer",
       "verifier",
     ],

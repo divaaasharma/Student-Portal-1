@@ -1,5 +1,6 @@
 /** Specialist agents — each returns plain text (composer turns it into spoken script). */
 
+import { normalizeResearchQuery } from "../medicalSearch.mjs";
 import { drugFactsViaMcp, mcpToolsEnabled } from "../mcp/mcpClient.mjs";
 
 function pickStudyMaterial(store, userId, activeFiles = []) {
@@ -116,28 +117,35 @@ export function createVoiceAgents(deps) {
     async research(utterance, ctx) {
       if (typeof buildResearchBrief === "function") {
         try {
-          const query = /daily briefing|drug updates?|morning briefing/i.test(utterance)
-            ? "latest medical research and drug safety updates"
-            : utterance;
+          const query = normalizeResearchQuery(utterance);
           const result = await buildResearchBrief(query, "synthesis");
           const brief = result?.brief;
-          if (brief?.body) {
-            const sources = (brief.sources || []).slice(0, 3)
-              .map((source, index) => `[${index + 1}] ${source.title}: ${source.url}`);
-            return `${String(brief.body).slice(0, 1200)}${sources.length ? `\n\nSources:\n${sources.join("\n")}` : ""}`;
+          if (brief?.body && brief?.sources?.length) {
+            const citations = brief.sources.slice(0, 5).map((source) => ({
+              title: source.title,
+              url: source.url,
+            }));
+            const papers = brief.sources.slice(0, 5).map((source, index) => {
+              const date = source.published ? ` (${source.published})` : "";
+              return `${index + 1}. ${source.title}${date}`;
+            });
+            return {
+              text: `${result.notice || `Retrieved ${papers.length} research papers.`}\n\n${papers.join("\n")}`,
+              mcpUsed: /via MCP/i.test(result.notice || ""),
+              citations,
+              researchUsed: true,
+            };
           }
+          if (result?.accepted) {
+            return result.notice || "PubMed returned no matching papers. Try a narrower medical topic.";
+          }
+          return result?.notice || "PubMed search rejected this query. Try a specific medical topic.";
         } catch (err) {
           console.error("research agent failed", err.message);
+          return "PubMed retrieval failed before papers could be returned. Please try again in a moment.";
         }
       }
-      return (
-        (await llmReply(
-          `Summarize current evidence-style teaching points (cite PMIDs if you know them) for: ${utterance}`,
-          ctx.user,
-          ctx.language,
-          [],
-        )) || "Try a specific research question, for example: mechanisms of ACE inhibitors in heart failure."
-      );
+      return "PubMed retrieval is not configured on this server.";
     },
 
     async case(utterance, ctx) {
@@ -200,7 +208,8 @@ export async function runAgentsParallel(plan, ctx, agentNames, agentRegistry) {
       const materialTitle = typeof raw === "object" && raw?.materialTitle ? raw.materialTitle : undefined;
       const mcpUsed = Boolean(typeof raw === "object" && raw?.mcpUsed);
       const citations = typeof raw === "object" && Array.isArray(raw?.citations) ? raw.citations : [];
-      return { agent: name, text: text.trim(), materialTitle, mcpUsed, citations };
+      const researchUsed = Boolean(typeof raw === "object" && raw?.researchUsed);
+      return { agent: name, text: text.trim(), materialTitle, mcpUsed, citations, researchUsed };
     }),
   );
   return results.filter((row) => row.text);

@@ -38,13 +38,50 @@ const CLINICAL =
   /\b(?:mechanism|pathophysiolog\w*|diagnos\w*|differential|treatments?|management|doses?|dosage|dosing|contraindicat\w*|adverse effects?|side effects?|guidelines?|symptoms?|etiolog\w*|prognosis|pharmacolog\w*|anatom\w*|physiolog\w*|workup|screening|therap\w*|heart failure|anemia|asthma|ace inhibitors?)\b/i;
 
 const MEDICAL =
-  /\b(?:diabet\w*|heart|cardiac|cardio\w*|kidney|renal|liver|hepat\w*|lung|pulmonary|asthma|pneumonia|brain|neuro\w*|cancer|infection|sepsis|antibiotic|vaccine|pharmac\w*|drug|medication|medicine|symptom|disease|diagnos\w*|clinical|patient|therap\w*|anemi\w*|blood|pathophysiolog\w*|hypertension|myocard\w*|ace inhibitors?|nsaids?|statins?|mbbs|usmle|healthcare|medical|medicine)\b/i;
+  /\b(?:diabet\w*|heart|cardiac|cardio\w*|kidney|renal|liver|hepat\w*|lung|pulmonary|asthma|pneumonia|brain|neuro\w*|cancer|infection|sepsis|antibiotic|vaccine|pharmac\w*|drug|medication|medicine|symptom|disease|diagnos\w*|clinical|patient|therap\w*|anemi\w*|blood|pathophysiolog\w*|hypertension|myocard\w*|ace inhibitors?|nsaids?|statins?|mbbs|usmle|healthcare|medical|medicine|gynecolog\w*|obstetr\w*|gynaec\w*|endometr\w*|fertility|reproductive)\b/i;
+
+const RESEARCH_INTENT =
+  /\b(?:research|papers?|pprs?|publications?|pubmed|evidence(?:-based)?|literature|journals?|citations?|sources?|studies|clinical trials?|randomi[sz]ed|rcts?|systematic reviews?|meta-?analys(?:is|es)|guidelines?|recent findings?|latest (?:findings?|studies|research))\b/i;
+
+/** Turn chatty AVA questions into a PubMed-friendly search string. */
+export function normalizeResearchQuery(raw) {
+  const text = String(raw || "")
+    .replace(/\b(?:pomed|pub\s+med)\b/gi, "PubMed")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!text) return "";
+  if (/daily briefing|drug updates?|morning briefing/i.test(text)) {
+    return "latest medical research and drug safety updates";
+  }
+  if (RESEARCH_INTENT.test(text)) {
+    const topicSentence = text
+      .split(/[.!?]+/)
+      .map((part) => part.trim())
+      .find((part) => part && MEDICAL.test(part) && !RESEARCH_INTENT.test(part));
+    if (topicSentence) return topicSentence.replace(/^(?:and|also)\s+/i, "").trim();
+    const onMatches = [...text.matchAll(/\bon\s+([a-z][a-z0-9\s\-/]{2,80})/gi)];
+    const topic =
+      onMatches.at(-1)?.[1]?.trim()
+      || text.match(/\b(?:papers?|pprs?|literature|research)\s+(?:on\s+)?([a-z][a-z0-9\s\-/]{2,80})/i)?.[1]?.trim()
+      || text.match(/\b(?:about|regarding)\s+([a-z][a-z0-9\s\-/]{2,80})/i)?.[1]?.trim();
+    if (topic) return topic
+      .replace(/\b(?:from|using|in)\s+PubMed\b.*$/i, "")
+      .replace(/\b(?:right now|today|please)\b.*$/i, "")
+      .replace(/\b(please|recent|latest|tell me|can you|could you|give me|show me|find me|u)\b/gi, "")
+      .replace(/^from\s+PubMed\b.*$/i, "")
+      .replace(/\s+/g, " ")
+      .trim() || text;
+  }
+  return text;
+}
 
 function isMedicalQuery(query) {
   const text = String(query || "").toLowerCase().replace(/\s+/g, " ").trim();
   if (!text) return false;
   if (/^(?:hi|hello|hey|thanks|thank you)[.!? ]*$/i.test(text)) return false;
-  return CLINICAL.test(text) || MEDICAL.test(text);
+  if (CLINICAL.test(text) || MEDICAL.test(text)) return true;
+  if (RESEARCH_INTENT.test(text) && MEDICAL.test(normalizeResearchQuery(text))) return true;
+  return false;
 }
 
 function hostAllowed(url) {
@@ -473,7 +510,7 @@ function emptyResearch(accepted, notice, query, mode) {
 
 export async function buildResearchBrief(rawQuery, rawMode) {
   const mode = rawMode === "protocol" ? "protocol" : "synthesis";
-  const query = String(rawQuery || "").replace(/\s+/g, " ").trim();
+  const query = normalizeResearchQuery(rawQuery);
   if (!query) return emptyResearch(false, "Enter a medical research question.", "", mode);
   if (query.length > MAX_QUERY_CHARS) return emptyResearch(false, "That question is too long.", query, mode);
   if (!isMedicalQuery(query)) {
