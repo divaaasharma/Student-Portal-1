@@ -53,6 +53,32 @@ assert.deepEqual(orchestratedResearch.plan.agents, ["research"]);
 assert.match(orchestratedResearch.text, /Recent cardiology paper \(2026 Dec\)/i);
 assert.equal(orchestratedResearch.citations[0]?.url, "https://pubmed.ncbi.nlm.nih.gov/12345678/");
 
+const recalledResearch = await handleOrchestratedTurn({
+  utterance: "phle maine blood pressure ke bare me kya research kri thi",
+  user: { user_id: "student-1", full_name: "Jennie", interests: [] },
+  store: {},
+  language: "hinglish",
+  activeFiles: [],
+  conversationContext: {
+    activities: [{ source: "medical_research", event_type: "search", topic_text: "blood pressure" }],
+  },
+  chatJson: async () => JSON.stringify({ agents: ["research"] }),
+  deps: { loadAvaLearning: async () => ({ topics: {}, cards: [], active_quiz: null }) },
+});
+assert.match(recalledResearch.text, /saved research activity includes blood pressure/i);
+assert.deepEqual(recalledResearch.citations, []);
+assert.deepEqual(recalledResearch.tools_used, ["orchestrator", "activity-history"]);
+
+const unknownResearchHistory = await handleOrchestratedTurn({
+  utterance: "I previously researched blood pressure",
+  user: { user_id: "student-1", full_name: "Jennie", interests: [] },
+  store: {}, language: "en", activeFiles: [], conversationContext: null,
+  chatJson: async () => JSON.stringify({ agents: ["research"] }),
+  deps: { loadAvaLearning: async () => ({ topics: {}, cards: [], active_quiz: null }) },
+});
+assert.match(unknownResearchHistory.text, /can.t verify/i);
+assert.deepEqual(unknownResearchHistory.citations, []);
+
 for (const query of [
   "What do clinical trials say about SGLT2 inhibitors?",
   "Give me evidence-based sources for hypertension management",
