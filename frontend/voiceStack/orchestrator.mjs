@@ -37,6 +37,24 @@ function updateMastery(learning, topic, correct) {
   current.next_review_at = new Date(Date.now() + intervalDays * 86400000).toISOString();
 }
 
+function isResearchHistoryRecall(utterance) {
+  const text = String(utterance || "");
+  const mentionsResearch = /\b(research(?:ed)?|search(?:ed)?|looked up|papers?|literature|study|studied)\b/i.test(text);
+  const refersToPast = /\b(previously|earlier|before|last time|in the past|pehle|pahle|maine|ki thi|kiya tha|dekha tha)\b/i.test(text);
+  return mentionsResearch && refersToPast;
+}
+
+function researchHistoryReply(ctx) {
+  const activityTopics = (ctx.activities || [])
+    .filter((row) => row.source === "medical_research" && row.topic_text)
+    .map((row) => String(row.topic_text).trim());
+  const topics = [...new Set([...activityTopics, ...(ctx.recent_research || [])].filter(Boolean))].slice(0, 3);
+  if (!topics.length) {
+    return "I can’t verify that from your saved research activity. If it was in another chat or was not saved, tell me the topic and I’ll continue without pretending I remember it.";
+  }
+  return `Yes — your saved research activity includes ${topics.join(", ")}. What would you like to revisit about it?`;
+}
+
 /**
  * Orchestrator: Router -> parallel agents -> Verifier -> Composer
  * (matches the architecture diagram; voice gateway supplies text turns.)
@@ -55,6 +73,16 @@ export async function handleOrchestratedTurn({
     ? await deps.loadAvaLearning(user.user_id)
     : legacyLearningState(store, user.user_id);
   const ctx = buildVoiceContext(store, user, utterance, { language, activeFiles, conversationContext, learningState: learning });
+  if (isResearchHistoryRecall(utterance)) {
+    return {
+      text: researchHistoryReply(ctx),
+      citations: [],
+      tools_used: ["orchestrator", "activity-history"],
+      metrics: { claims_checked: 1, abstain: false },
+      agents: [],
+      learning: { weak_topics: [] },
+    };
+  }
   if (/\b(?:what are my interests|my interests|what do i study|what is my profile|who am i)\b/i.test(utterance)) {
     const interests = (user.interests || []).map((item) => String(item).trim()).filter(Boolean);
     const profile = /\b(?:what is my profile|who am i)\b/i.test(utterance)
