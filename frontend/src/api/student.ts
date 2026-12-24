@@ -113,6 +113,11 @@ export async function updateStudentSettings(payload: {
   email?: string;
   phone_e164?: string;
   privacy?: Partial<StudentPrivacySettings>;
+  ava_memory?: {
+    enabled?: boolean;
+    activity_enabled?: boolean;
+    auto_extract?: boolean;
+  };
 }): Promise<StudentSettingsData> {
   const response = await apiClient.patch<StudentSettingsData>("/api/student/settings", payload);
   return response.data;
@@ -864,19 +869,45 @@ export type StudentAvaReply = {
   transcript?: string;
   citations?: Array<{ title: string; url: string | null }>;
   learning?: { weak_topics: string[] } | null;
+  session_id?: string;
 };
+
+export type StudentAvaServerSession = {
+  id: string;
+  title: string;
+  updated_at: string;
+  messages: Array<{ id: string; role: "user" | "assistant"; content: string; created_at?: string }>;
+};
+
+export async function fetchStudentAvaSessions(): Promise<StudentAvaServerSession[]> {
+  const response = await apiClient.get<{ sessions: StudentAvaServerSession[] }>("/api/student/assistant/sessions");
+  return response.data.sessions ?? [];
+}
+
+export async function deleteStudentAvaSession(sessionId: string): Promise<void> {
+  await apiClient.delete(`/api/student/assistant/sessions/${encodeURIComponent(sessionId)}`);
+}
+
+export async function clearStudentAvaMemories(): Promise<number> {
+  const response = await apiClient.delete<{ deleted: number }>("/api/student/assistant/memories");
+  return response.data.deleted || 0;
+}
 
 export async function sendStudentAva(
   message: string,
   confirmationToken?: string,
   activeFiles?: string[],
   language: "en" | "hi" | "hinglish" | "el" | "es" | "auto" = "en",
+  sessionId?: string,
+  preserveMemory = true,
 ): Promise<StudentAvaReply> {
   const response = await apiClient.post<StudentAvaReply>("/api/student/assistant/chat", {
     message,
     confirmation_token: confirmationToken ?? null,
     active_files: activeFiles ?? [],
     language,
+    session_id: sessionId,
+    preserve_memory: preserveMemory,
   });
   return response.data;
 }
@@ -885,6 +916,8 @@ export async function sendStudentAvaVoice(
   audio: Blob,
   language: "en" | "hi" | "hinglish" | "el" | "es" | "auto",
   activeFiles?: string[],
+  sessionId?: string,
+  preserveMemory = true,
 ): Promise<StudentAvaReply> {
   const body = new FormData();
   const kind = (audio.type || "").toLowerCase();
@@ -892,14 +925,17 @@ export async function sendStudentAvaVoice(
   body.append("audio", audio, filename);
   body.append("language", language);
   body.append("active_files", JSON.stringify(activeFiles ?? []));
+  if (sessionId) body.append("session_id", sessionId);
+  body.append("preserve_memory", String(preserveMemory));
   const response = await apiClient.post<StudentAvaReply>("/api/student/assistant/voice", body, { timeout: 120000 });
   return response.data;
 }
 
-export async function sendStudentAvaPhoto(photo: File, message: string): Promise<StudentAvaReply> {
+export async function sendStudentAvaPhoto(photo: File, message: string, sessionId?: string): Promise<StudentAvaReply> {
   const body = new FormData();
   body.append("photo", photo);
   if (message.trim()) body.append("message", message.trim());
+  if (sessionId) body.append("session_id", sessionId);
   const response = await apiClient.post<StudentAvaReply>("/api/student/assistant/photo", body, { timeout: 120000 });
   return response.data;
 }

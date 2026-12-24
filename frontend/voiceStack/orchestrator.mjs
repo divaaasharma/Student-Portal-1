@@ -5,11 +5,11 @@ import { verifyAgentOutputs } from "./verifier.mjs";
 import { composeSpokenScript } from "./composer.mjs";
 
 export function voiceOrchestratorEnabled() {
-  const flag = (process.env.STUDENT_VOICE_ORCHESTRATOR || "").trim().toLowerCase();
-  return flag === "1" || flag === "true" || flag === "yes";
+  const flag = (process.env.STUDENT_VOICE_ORCHESTRATOR ?? "true").trim().toLowerCase();
+  return flag !== "0" && flag !== "false" && flag !== "no" && flag !== "off";
 }
 
-function learningState(store, userId) {
+function legacyLearningState(store, userId) {
   if (!store.voice_learning) store.voice_learning = {};
   if (!store.voice_learning[userId]) store.voice_learning[userId] = { topics: {}, cards: [], active_quiz: null };
   return store.voice_learning[userId];
@@ -47,11 +47,28 @@ export async function handleOrchestratedTurn({
   store,
   language,
   activeFiles,
+  conversationContext,
   chatJson,
   deps,
 }) {
-  const ctx = buildVoiceContext(store, user, utterance, { language, activeFiles });
-  const learning = learningState(store, user.user_id);
+  const learning = typeof deps.loadAvaLearning === "function"
+    ? await deps.loadAvaLearning(user.user_id)
+    : legacyLearningState(store, user.user_id);
+  const ctx = buildVoiceContext(store, user, utterance, { language, activeFiles, conversationContext, learningState: learning });
+  if (/\b(?:what are my interests|my interests|what do i study|what is my profile|who am i)\b/i.test(utterance)) {
+    const interests = (user.interests || []).map((item) => String(item).trim()).filter(Boolean);
+    const profile = /\b(?:what is my profile|who am i)\b/i.test(utterance)
+      ? `You are ${user.full_name || "a student"}${user.course_year ? `, ${user.course_year}` : ""}${user.institution ? ` at ${user.institution}` : ""}. `
+      : "";
+    return {
+      text: `${profile}${interests.length ? `Your saved academic interests are: ${interests.join(", ")}.` : "You have not saved any academic interests yet."}`,
+      citations: [],
+      tools_used: ["orchestrator", "student-profile"],
+      metrics: { claims_checked: 1, abstain: false },
+      agents: [],
+      learning: { weak_topics: [] },
+    };
+  }
   const looksLikeCommand = /\b(quiz|test me|revise|flashcard|briefing|explain|what|why|how|stop|cancel)\b/i.test(utterance);
   if (learning.active_quiz && !looksLikeCommand) {
     const active = learning.active_quiz;
@@ -62,7 +79,8 @@ export async function handleOrchestratedTurn({
     const result = parseEvaluation(raw);
     updateMastery(learning, active.topic, result.correct);
     learning.active_quiz = null;
-    deps.writeStore?.(store);
+    if (typeof deps.saveAvaLearning === "function") await deps.saveAvaLearning(user.user_id, learning);
+    else deps.writeStore?.(store);
     return {
       text: `${result.correct ? "Correct." : "Not quite."} ${result.feedback} Say “quiz me” for the next question.`,
       citations: [],
@@ -76,8 +94,9 @@ export async function handleOrchestratedTurn({
   ctx.streak_days = deps.streakDays ?? 0;
 
   const agentRegistry = createVoiceAgents(deps);
-  const outputs = await runAgentsParallel(plan, ctx, plan.agents, agentRegistry);
+  let outputs = await runAgentsParallel(plan, ctx, plan.agents, agentRegistry);
   const documentOutput = outputs.find((row) => row.agent === "document");
+  const mcpOutputs = outputs.filter((row) => row.mcpUsed);
 
   let sourceMatches = [...outputs.map((row) => row.text).join("\n").matchAll(/\[(\d+)\]\s+([^:\n]+):\s+(https?:\/\/\S+)/g)];
   if (!sourceMatches.length && !documentOutput && plan.agents.some((name) => name === "tutor" || name === "drug")) {
@@ -92,7 +111,10 @@ export async function handleOrchestratedTurn({
     }
   }
 
-  const citations = documentOutput
+  const outputCitations = outputs.flatMap((row) => row.citations || []);
+  const citations = outputCitations.length
+    ? outputCitations.slice(0, 5)
+    : documentOutput
     ? [
         {
           title:
@@ -110,13 +132,23 @@ export async function handleOrchestratedTurn({
   const spoken = composeSpokenScript(verified, composerStyle(ctx));
   if (plan.agents.includes("quiz") && verified[0]?.text) {
     learning.active_quiz = { topic: plan.topic || ctx.weak_topics?.[0] || "general medicine", question: verified[0].text, asked_at: new Date().toISOString() };
-    deps.writeStore?.(store);
+    if (typeof deps.saveAvaLearning === "function") await deps.saveAvaLearning(user.user_id, learning);
+    else deps.writeStore?.(store);
   }
 
   return {
     text: spoken,
     citations,
-    tools_used: ["orchestrator", "router", ...verified.map((v) => v.agent), "composer", "verifier"],
+    tools_used: [
+      "orchestrator",
+      "router",
+      ...verified.map((v) => v.agent),
+      ...(mcpOutputs.length ? ["mcp"] : []),
+      ...(mcpOutputs.some((row) => row.agent === "research") ? ["pubmed"] : []),
+      ...(mcpOutputs.some((row) => row.agent === "drug") ? ["openfda", "rxnorm"] : []),
+      "composer",
+      "verifier",
+    ],
     plan,
     metrics,
     agents: verified,

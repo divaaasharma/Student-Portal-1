@@ -31,6 +31,13 @@ function getPool() {
   return pool;
 }
 
+/** Shared, parameterized access for small portal-owned tables. */
+export async function portalDbQuery(text, params = []) {
+  const db = getPool();
+  if (!db) return null;
+  return db.query(text, params);
+}
+
 export async function loadAccountDocument() {
   const db = getPool();
   if (!db) return null;

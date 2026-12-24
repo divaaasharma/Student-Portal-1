@@ -52,13 +52,15 @@ export function attachVoiceAssistantWs(server, { userFromSession, sessionCookie 
         const text = String(message.text || "").trim();
         const language = String(message.language || "en").toLowerCase();
         const activeFiles = Array.isArray(message.active_files) ? message.active_files : [];
+        const sessionId = String(message.session_id || "").trim();
+        const preserveMemory = message.preserve_memory !== false;
         if (!text) {
           sendJson(ws, { type: "voice.error", detail: "Missing text" });
           return;
         }
         sendJson(ws, { type: "voice.processing" });
         try {
-          const reply = await onTextTurn(user, { text, language, activeFiles });
+          const reply = await onTextTurn(user, { text, language, activeFiles, sessionId, preserveMemory });
           sendJson(ws, {
             type: "voice.reply",
             text: reply.text,

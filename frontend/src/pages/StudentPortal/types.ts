@@ -478,12 +478,20 @@ export interface StudentPrivacySettings {
   allow_direct_messages: boolean;
 }
 
+export interface StudentAvaMemorySettings {
+  enabled: boolean;
+  activity_enabled: boolean;
+  auto_extract: boolean;
+  extraction_ready: boolean;
+}
+
 export interface StudentSettingsData extends StudentPublicProfile {
   email: string | null;
   phone_e164: string | null;
   has_avatar: boolean;
   avatar_url: string | null;
   privacy: StudentPrivacySettings;
+  ava_memory: StudentAvaMemorySettings;
 }
 
 export interface CommunityJoinRequestItem {
