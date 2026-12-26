@@ -84,6 +84,7 @@ import {
   clearAvaMemories,
   extractAutomaticMemory,
   forgetAvaMemory,
+  getAvaMemoryProfile,
   listAvaMemories,
   loadAvaLearning,
   logStudentActivity,
@@ -91,6 +92,7 @@ import {
   retrieveStudentActivity,
   saveAvaLearning,
   saveAvaMemory,
+  updateAvaMemory,
 } from "./avaLongTermMemory.mjs";
 import {
   OpenAlexError,
@@ -401,7 +403,7 @@ function settingsPayload(user) {
     ava_memory: {
       enabled: user.ava_memory?.enabled !== false,
       activity_enabled: user.ava_memory?.activity_enabled !== false,
-      auto_extract: user.ava_memory?.auto_extract === true,
+      auto_extract: user.ava_memory?.auto_extract !== false,
       extraction_ready: automaticExtractionEnabled({ auto_extract: true }),
     },
   };
@@ -784,23 +786,16 @@ async function openaiTtsAudio(text) {
   return { audio: buffer, provider: "openai", voice: AVA_TTS_VOICE };
 }
 
-/** ElevenLabs first, then OpenAI — browser speech is the client-side last resort. */
+/** AVA uses one voice provider so live and replay tone never changes. */
 async function synthesizeAvaSpeech(text, language = "en") {
-  if (elevenLabsConfigured()) {
-    try {
-      const result = await elevenLabsTtsAudio(text, language);
-      if (result?.audio) {
-        return {
-          audio: result.audio,
-          provider: "elevenlabs",
-          voice: result.voice.label || result.voice.name || result.voice.id,
-        };
-      }
-    } catch (err) {
-      console.error("elevenlabs tts failed; trying OpenAI fallback", err.message);
-    }
-  }
-  return openaiTtsAudio(text);
+  if (!elevenLabsConfigured()) return null;
+  const result = await elevenLabsTtsAudio(text, language);
+  if (!result?.audio) return null;
+  return {
+    audio: result.audio,
+    provider: "elevenlabs",
+    voice: result.voice.label || result.voice.name || result.voice.id,
+  };
 }
 
 function localAssistantReply(message, user) {
@@ -1138,10 +1133,33 @@ async function avaMemoryCommand(user, message, sourceMessageId = null) {
       : "I don’t have any long-term memories saved about you yet.";
     return avaReply(body, ["memory", "list"]);
   }
+  if (/\b(?:which|what) exam (?:am i|i am|i'm) (?:preparing|studying)(?: for)?\b|\bmy (?:target )?exam\b/i.test(text)) {
+    const rows = await listAvaMemories(user.user_id);
+    const exam = rows.find((row) => row.kind === "goal" && /exam/i.test(row.subject));
+    const preference = rows.find((row) => row.kind === "preference" && /style|explanation|response/i.test(row.subject));
+    if (!exam) return avaReply("I don’t have your target exam saved yet. Tell me “My target exam is …” and I’ll remember it across chats.", ["memory", "recall"]);
+    return avaReply(`You’re preparing for ${exam.content.value}.${preference ? ` You prefer ${preference.content.value}.` : ""}`, ["memory", "recall"]);
+  }
   return null;
 }
 
+async function backfillAvaMemoriesFromHistory(user) {
+  if (!automaticExtractionEnabled(user.ava_memory || {})) return;
+  if ((await listAvaMemories(user.user_id)).length) return;
+  const sessions = await listAvaSessions(user.user_id, 50);
+  for (const session of sessions) {
+    for (const turn of session.messages || []) {
+      if (turn.role !== "user") continue;
+      const candidates = extractAutomaticMemory(turn.content, { fromDocument: Boolean(turn.metadata?.active_files?.length) });
+      for (const candidate of candidates) {
+        await saveAvaMemory(user.user_id, { ...candidate, source: "conversation_history", source_message_id: turn.id });
+      }
+    }
+  }
+}
+
 async function enrichAvaContext(user, message, context) {
+  await backfillAvaMemoriesFromHistory(user);
   const memories = user.ava_memory?.enabled === false ? [] : await retrieveAvaMemories(user.user_id, message, 6);
   const activities = user.ava_memory?.activity_enabled === false ? [] : await retrieveStudentActivity(user.user_id, message, 6);
   return { ...context, memories, activities };
@@ -3242,6 +3260,12 @@ export function mountStudentApiRoutes(app) {
     return res.json({ memories: await listAvaMemories(user.user_id), evaluation: automaticExtractionEvaluation() });
   });
 
+  app.get("/api/student/assistant/memory-profile", async (req, res) => {
+    const user = requireLocalStudent(req, res);
+    if (!user) return;
+    return res.json(await getAvaMemoryProfile(user.user_id));
+  });
+
   app.post("/api/student/assistant/memories", async (req, res) => {
     const user = requireLocalStudent(req, res);
     if (!user) return;
@@ -3265,6 +3289,17 @@ export function mountStudentApiRoutes(app) {
     if (!user) return;
     const deleted = await forgetAvaMemory(user.user_id, req.params.memoryId);
     return res.status(deleted ? 200 : 404).json({ deleted: Boolean(deleted) });
+  });
+
+  app.patch("/api/student/assistant/memories/:memoryId", async (req, res) => {
+    const user = requireLocalStudent(req, res);
+    if (!user) return;
+    try {
+      const memory = await updateAvaMemory(user.user_id, req.params.memoryId, req.body || {});
+      return memory ? res.json({ memory }) : res.status(404).json({ detail: "Memory not found." });
+    } catch (err) {
+      return res.status(err.statusCode || 400).json({ detail: err.message });
+    }
   });
 
   app.get("/api/student/assistant/memory-evaluation", (req, res) => {
@@ -3525,15 +3560,10 @@ export function mountStudentApiRoutes(app) {
     try {
       const spoken = await synthesizeAvaSpeech(text, language);
       if (!spoken?.audio) {
-        // No cloud key — frontend falls back to browser female synthesis.
         return res.status(501).json({
-          detail:
-            "Set ELEVENLABS_API_KEY (preferred) or OPENAI_API_KEY for cloud TTS, or use browser voice playback.",
-          voice: elevenLabsConfigured() ? resolveElevenLabsVoice().label : AVA_TTS_VOICE,
-          providers: {
-            elevenlabs: elevenLabsConfigured(),
-            openai: Boolean((process.env.OPENAI_API_KEY || process.env.LLM_API_KEY || "").trim()),
-          },
+          detail: "ElevenLabs voice playback is not configured.",
+          voice: elevenLabsConfigured() ? resolveElevenLabsVoice().label : null,
+          providers: { elevenlabs: elevenLabsConfigured() },
         });
       }
       res.setHeader("Content-Type", "audio/mpeg");

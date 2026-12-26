@@ -217,24 +217,13 @@ export function useVoicePlayback(
     try {
       const blob = await fetchRef.current(spoken);
       const url = remember(messageId, blob);
-      if (token !== generationRef.current) return;
       if (!url) throw new Error("Audio URL was not created");
-      const audio = ensureAudio();
-      audio.src = url;
-      audio.currentTime = 0;
-      if (stateRef.current.playbackStatus === "paused") return;
-      await audio.play();
-      if (token !== generationRef.current) {
-        audio.pause();
-        return;
-      }
-      commit({ activeSource: "live", activeMessageId: messageId, playbackStatus: "playing" });
+      if (token !== generationRef.current || keepPaused || stateRef.current.playbackStatus === "paused") return;
+      await playUrl(url, "live", messageId);
     } catch {
-      if (token !== generationRef.current) return;
-      if (stateRef.current.playbackStatus === "paused") return;
-      if (!speakWithSynthesis(spoken, token, "live", messageId)) commit(IDLE);
+      if (token === generationRef.current) commit(IDLE);
     }
-  }, [commit, dismissLive, ensureAudio, haltAudio, remember, speakWithSynthesis]);
+  }, [commit, dismissLive, haltAudio, playUrl, remember]);
 
   const toggleLiveSpeaker = useCallback(() => {
     const current = stateRef.current;
@@ -299,8 +288,7 @@ export function useVoicePlayback(
         if (token !== generationRef.current) return;
         url = remember(messageId, blob);
       } catch {
-        if (token !== generationRef.current) return;
-        if (!speakWithSynthesis(text, token, "message", messageId)) commit(IDLE);
+        if (token === generationRef.current) commit(IDLE);
         return;
       }
     }
@@ -310,7 +298,7 @@ export function useVoicePlayback(
     } catch {
       if (token === generationRef.current) commit(IDLE);
     }
-  }, [commit, haltAudio, playUrl, remember, speakWithSynthesis]);
+  }, [commit, haltAudio, playUrl, remember]);
 
   const urlFor = useCallback((messageId: string) => urlsRef.current.get(messageId) ?? null, []);
 
