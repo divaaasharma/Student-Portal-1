@@ -2,7 +2,16 @@ import crypto from "crypto";
 import { communityDbEnabled, portalDbQuery } from "./communityDb.mjs";
 import { flushStore, readStore, writeStore } from "./studentStore.mjs";
 
-const MEMORY_KINDS = new Set(["preference", "goal", "knowledge_state", "study_context", "explicit_fact"]);
+export const MEMORY_LAYERS = ["personal", "learning", "conversational", "research", "clinical"];
+const MEMORY_KINDS = new Set(["preference", "goal", "knowledge_state", "learning_gap", "mastery", "study_context", "conversation_context", "research_interest", "research_reference", "clinical_case", "clinical_reasoning", "explicit_fact"]);
+const LAYER_BY_KIND = {
+  preference: "personal", goal: "personal", explicit_fact: "personal",
+  knowledge_state: "learning", learning_gap: "learning", mastery: "learning", study_context: "learning",
+  conversation_context: "conversational",
+  research_interest: "research", research_reference: "research",
+  clinical_case: "clinical", clinical_reasoning: "clinical",
+};
+const IMPORTANCE = new Set(["low", "medium", "high"]);
 const SENSITIVE = /\b(diagnos(?:is|ed)|pregnan|hiv|cancer|depress|anxiety|medication|password|secret|api key|credit card)\b/i;
 const AUTO_FIXTURES = [
   ["My exam is NEET-PG", "goal"],
@@ -30,6 +39,12 @@ async function ensureTables() {
       embedding jsonb, last_used_at timestamptz, expires_at timestamptz,
       created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now()
     );
+    ALTER TABLE ava_memories ADD COLUMN IF NOT EXISTS layer text;
+    ALTER TABLE ava_memories ADD COLUMN IF NOT EXISTS topic text;
+    ALTER TABLE ava_memories ADD COLUMN IF NOT EXISTS importance text NOT NULL DEFAULT 'medium';
+    ALTER TABLE ava_memories ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT 'conversation';
+    ALTER TABLE ava_memories ADD COLUMN IF NOT EXISTS feedback text;
+    ALTER TABLE ava_memories ADD COLUMN IF NOT EXISTS metadata jsonb NOT NULL DEFAULT '{}'::jsonb;
     CREATE INDEX IF NOT EXISTS ava_memories_student_status ON ava_memories(student_id, status, updated_at DESC);
     CREATE TABLE IF NOT EXISTS student_activity (
       id text PRIMARY KEY, student_id text NOT NULL, source text NOT NULL, event_type text NOT NULL,
@@ -87,7 +102,15 @@ function normalizedCandidate(input) {
   if (!value) return null;
   const sensitive = Boolean(input?.sensitive) || SENSITIVE.test(value);
   if (sensitive) return null;
-  return { kind, subject, value, sensitive: false, confidence: Math.min(1, Math.max(0, Number(input?.confidence) || 1)) };
+  const layer = MEMORY_LAYERS.includes(input?.layer) ? input.layer : LAYER_BY_KIND[kind] || "personal";
+  const importance = IMPORTANCE.has(input?.importance) ? input.importance : (kind === "learning_gap" || kind === "goal" ? "high" : "medium");
+  const expiresAt = input?.expires_at && !Number.isNaN(Date.parse(input.expires_at)) ? new Date(input.expires_at).toISOString() : null;
+  return {
+    kind, layer, subject, topic: String(input?.topic || subject).trim().slice(0, 120), value,
+    importance, source: String(input?.source || "conversation").trim().slice(0, 80),
+    metadata: input?.metadata && typeof input.metadata === "object" ? input.metadata : {}, expires_at: expiresAt,
+    sensitive: false, confidence: Math.min(1, Math.max(0, Number(input?.confidence) || 1)),
+  };
 }
 
 export async function saveAvaMemory(studentId, input) {
@@ -108,9 +131,9 @@ export async function saveAvaMemory(studentId, input) {
     );
     if (existing.rows[0]) return existing.rows[0];
     const result = await portalDbQuery(
-      `INSERT INTO ava_memories (id, student_id, kind, subject, content, source_message_id, confidence, sensitive, embedding)
-       VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7,false,$8::jsonb) RETURNING *`,
-      [id, String(studentId), candidate.kind, candidate.subject, JSON.stringify({ value: candidate.value }), input.source_message_id || null, candidate.confidence, JSON.stringify(vector)],
+      `INSERT INTO ava_memories (id, student_id, kind, layer, subject, topic, content, source_message_id, confidence, importance, source, metadata, sensitive, embedding, expires_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$12::jsonb,false,$13::jsonb,$14) RETURNING *`,
+      [id, String(studentId), candidate.kind, candidate.layer, candidate.subject, candidate.topic, JSON.stringify({ value: candidate.value }), input.source_message_id || null, candidate.confidence, candidate.importance, candidate.source, JSON.stringify(candidate.metadata), JSON.stringify(vector), candidate.expires_at],
     );
     return result.rows[0];
   }
@@ -131,12 +154,48 @@ export async function saveAvaMemory(studentId, input) {
 export async function listAvaMemories(studentId, { status = "active" } = {}) {
   if (await ensureTables()) {
     const result = await portalDbQuery(
-      "SELECT id, kind, subject, content, confidence, status, embedding, created_at, updated_at FROM ava_memories WHERE student_id=$1 AND status=$2 ORDER BY updated_at DESC LIMIT 200",
+      "SELECT id, kind, COALESCE(layer,'personal') AS layer, subject, COALESCE(topic,subject) AS topic, content, confidence, importance, source, feedback, metadata, status, embedding, expires_at, created_at, updated_at FROM ava_memories WHERE student_id=$1 AND status=$2 AND (expires_at IS NULL OR expires_at > now()) ORDER BY updated_at DESC LIMIT 200",
       [String(studentId), status],
     );
     return result.rows;
   }
-  return Object.values(memoryStore().ava_memories).filter((row) => row.student_id === String(studentId) && row.status === status).sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
+  const now = Date.now();
+  return Object.values(memoryStore().ava_memories).filter((row) => row.student_id === String(studentId) && row.status === status && (!row.expires_at || Date.parse(row.expires_at) > now)).map((row) => ({ ...row, layer: row.layer || LAYER_BY_KIND[row.kind] || "personal", topic: row.topic || row.subject, importance: row.importance || "medium", source: row.source || "conversation" })).sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
+}
+
+export async function updateAvaMemory(studentId, memoryId, input = {}) {
+  const rows = await listAvaMemories(studentId);
+  const current = rows.find((row) => row.id === memoryId);
+  if (!current) return null;
+  const candidate = normalizedCandidate({ ...current, ...input, value: input.value ?? current.content?.value });
+  if (!candidate) throw Object.assign(new Error("Sensitive or empty information cannot be saved as AVA memory."), { statusCode: 400 });
+  if (await ensureTables()) {
+    const result = await portalDbQuery(
+      `UPDATE ava_memories SET kind=$1,layer=$2,subject=$3,topic=$4,content=$5::jsonb,confidence=$6,importance=$7,source=$8,metadata=$9::jsonb,feedback=$10,expires_at=$11,updated_at=now() WHERE id=$12 AND student_id=$13 AND status='active' RETURNING *`,
+      [candidate.kind,candidate.layer,candidate.subject,candidate.topic,JSON.stringify({ value: candidate.value }),candidate.confidence,candidate.importance,candidate.source,JSON.stringify(candidate.metadata),input.feedback || current.feedback || null,candidate.expires_at,memoryId,String(studentId)],
+    );
+    return result.rows[0] || null;
+  }
+  const store = memoryStore(); const row = store.ava_memories[memoryId];
+  if (!row || row.student_id !== String(studentId) || row.status !== "active") return null;
+  Object.assign(row, candidate, { content: { value: candidate.value }, feedback: input.feedback || row.feedback || null, updated_at: new Date().toISOString() });
+  writeStore(store); await flushStore(); return row;
+}
+
+export async function getAvaMemoryProfile(studentId) {
+  const memories = await listAvaMemories(studentId);
+  const learning = await loadAvaLearning(studentId);
+  const byLayer = Object.fromEntries(MEMORY_LAYERS.map((layer) => [layer, memories.filter((row) => row.layer === layer).length]));
+  const strengths = [], weaknesses = [];
+  for (const [topic, state] of Object.entries(learning?.topics || {})) {
+    const mastery = Number(state?.mastery || 0);
+    (mastery >= 70 ? strengths : weaknesses).push({ topic, mastery });
+  }
+  for (const row of memories) {
+    if (row.kind === "learning_gap" && !weaknesses.some((item) => item.topic.toLowerCase() === row.topic.toLowerCase())) weaknesses.push({ topic: row.topic, mastery: null });
+    if (row.kind === "mastery" && !strengths.some((item) => item.topic.toLowerCase() === row.topic.toLowerCase())) strengths.push({ topic: row.topic, mastery: null });
+  }
+  return { total: memories.length, by_layer: byLayer, strengths, weaknesses, interests: memories.filter((row) => row.kind === "research_interest" || (row.kind === "preference" && /interest/i.test(row.subject))), memories };
 }
 
 export async function forgetAvaMemory(studentId, target) {
@@ -184,7 +243,8 @@ export async function retrieveAvaMemories(studentId, query, limit = 6) {
     const ageDays = Math.max(0, (now - new Date(row.updated_at || row.created_at).getTime()) / 86400000);
     const recency = 0.5 ** (ageDays / 30);
     const similarity = queryVector ? Math.max(semantic, lexical * 0.8) : lexical;
-    return { ...row, score: 0.45 * similarity + 0.2 * Number(row.confidence || 1) + 0.2 * recency + 0.15 };
+    const importance = row.importance === "high" ? 1 : row.importance === "low" ? 0.25 : 0.6;
+    return { ...row, score: 0.45 * similarity + 0.2 * Number(row.confidence || 1) + 0.15 * recency + 0.1 * importance + 0.1 };
   }).filter((row) => row.score >= 0.35).sort((a, b) => b.score - a.score).slice(0, Math.min(6, limit));
 }
 
@@ -197,7 +257,32 @@ export async function logStudentActivity(studentId, source, eventType, detail = 
       [row.id,row.student_id,row.source,row.event_type,row.topic_text,row.entity_ref,row.outcome,JSON.stringify(row.payload)],
     );
   } else { const store = memoryStore(); store.student_activity.push(row); store.student_activity = store.student_activity.slice(-5000); writeStore(store); await flushStore(); }
+  if (/quiz|answer/i.test(eventType) && row.topic_text) {
+    const outcome = String(row.outcome || "").toLowerCase();
+    const incorrect = isIncorrectOutcome(outcome, detail.payload);
+    if (incorrect) {
+      const recent = await recentTopicFailures(studentId, row.topic_text);
+      if (recent >= 2) await saveAvaMemory(studentId, { kind: "learning_gap", layer: "learning", subject: row.topic_text, topic: row.topic_text, value: `Needs revision after ${recent} recent incorrect answers`, source: source || "quiz_activity", confidence: Math.min(0.98, 0.7 + recent * 0.07), importance: "high", metadata: { recent_failures: recent } });
+    }
+  }
   return row;
+}
+
+async function recentTopicFailures(studentId, topic) {
+  let rows;
+  if (await ensureTables()) {
+    const result = await portalDbQuery("SELECT outcome,payload FROM student_activity WHERE student_id=$1 AND lower(topic_text)=lower($2) AND event_type ~* '(quiz|answer)' ORDER BY created_at DESC LIMIT 10", [String(studentId), topic]);
+    rows = result.rows;
+  } else rows = memoryStore().student_activity.filter((item) => item.student_id === String(studentId) && String(item.topic_text).toLowerCase() === String(topic).toLowerCase() && /quiz|answer/i.test(item.event_type)).slice(-10);
+  return rows.filter((item) => isIncorrectOutcome(item.outcome, item.payload)).length;
+}
+
+function isIncorrectOutcome(outcome, payload = {}) {
+  if (payload?.correct === false) return true;
+  const text = String(outcome || "").toLowerCase();
+  if (/wrong|incorrect|fail/.test(text)) return true;
+  const ratio = text.match(/\b(\d+)\s*\/\s*(\d+)\b/);
+  return ratio ? Number(ratio[2]) > 0 && Number(ratio[1]) / Number(ratio[2]) < 0.5 : false;
 }
 
 export async function retrieveStudentActivity(studentId, query, limit = 6) {
@@ -246,11 +331,16 @@ export async function saveAvaLearning(studentId, state) {
 export function extractAutomaticMemory(text, { fromDocument = false } = {}) {
   const input = String(text || "").trim();
   if (!input || fromDocument || SENSITIVE.test(input)) return [];
+  const candidates = [];
   let match = input.match(/\bmy (?:target )?exam is ([^.!?]{2,80})/i);
-  if (match) return [{ kind: "goal", subject: "exam", value: match[1].trim(), confidence: 0.95 }];
+  if (match) candidates.push({ kind: "goal", subject: "exam", value: match[1].trim(), confidence: 0.95 });
   match = input.match(/\bi prefer ([^.!?]{2,120})/i);
-  if (match) return [{ kind: "preference", subject: "response style", value: match[1].trim(), confidence: 0.9 }];
-  return [];
+  if (match) candidates.push({ kind: "preference", subject: "response style", value: match[1].trim(), confidence: 0.9 });
+  match = input.match(/\bi(?:'m| am) (?:interested in|studying) ([^.!?]{2,100})/i);
+  if (match) candidates.push({ kind: "research_interest", layer: "research", subject: "academic interest", topic: match[1].trim(), value: match[1].trim(), confidence: 0.86, source: "conversation" });
+  match = input.match(/\bi (?:struggle with|keep getting) ([^.!?]{2,100})(?: wrong)?/i);
+  if (match) candidates.push({ kind: "learning_gap", layer: "learning", subject: match[1].trim(), topic: match[1].trim(), value: "Student reported needing revision", confidence: 0.85, importance: "high", source: "conversation" });
+  return candidates;
 }
 
 export function automaticExtractionEvaluation() {
@@ -264,5 +354,7 @@ export function automaticExtractionEvaluation() {
 
 export function automaticExtractionEnabled(settings = {}) {
   const env = /^(1|true|yes)$/i.test(String(process.env.AVA_AUTO_MEMORY_EXTRACTION || ""));
-  return env && settings.auto_extract === true && automaticExtractionEvaluation().passed;
+  // Legacy accounts have no ava_memory object. Treat absence as the evaluated
+  // default while still respecting an explicit student opt-out.
+  return env && settings.auto_extract !== false && automaticExtractionEvaluation().passed;
 }

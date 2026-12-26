@@ -893,6 +893,33 @@ export async function clearStudentAvaMemories(): Promise<number> {
   return response.data.deleted || 0;
 }
 
+export type StudentAvaMemory = {
+  id: string; kind: string; layer: "personal" | "learning" | "conversational" | "research" | "clinical";
+  subject: string; topic: string; content: { value: string }; confidence: number; importance: "low" | "medium" | "high";
+  source: string; feedback?: string | null; created_at: string; updated_at: string; expires_at?: string | null;
+};
+
+export type StudentAvaMemoryProfile = {
+  total: number; by_layer: Record<StudentAvaMemory["layer"], number>;
+  strengths: Array<{ topic: string; mastery: number | null }>;
+  weaknesses: Array<{ topic: string; mastery: number | null }>;
+  interests: StudentAvaMemory[]; memories: StudentAvaMemory[];
+};
+
+export async function fetchStudentAvaMemoryProfile(): Promise<StudentAvaMemoryProfile> {
+  const response = await apiClient.get<StudentAvaMemoryProfile>("/api/student/assistant/memory-profile");
+  return response.data;
+}
+
+export async function updateStudentAvaMemory(memoryId: string, payload: Partial<{ value: string; subject: string; importance: StudentAvaMemory["importance"]; feedback: "useful" | "incorrect" }>): Promise<StudentAvaMemory> {
+  const response = await apiClient.patch<{ memory: StudentAvaMemory }>(`/api/student/assistant/memories/${encodeURIComponent(memoryId)}`, payload);
+  return response.data.memory;
+}
+
+export async function deleteStudentAvaMemory(memoryId: string): Promise<void> {
+  await apiClient.delete(`/api/student/assistant/memories/${encodeURIComponent(memoryId)}`);
+}
+
 export async function sendStudentAva(
   message: string,
   confirmationToken?: string,
@@ -979,7 +1006,7 @@ export async function speakStudentAva(text: string, language: "en" | "hi" | "hin
   const response = await apiClient.post("/api/student/assistant/speak", { text, language }, { responseType: "blob", timeout: 60000 });
   const blob = response.data as Blob;
   const contentType = String(response.headers?.["content-type"] || blob?.type || "").toLowerCase();
-  // Server returns JSON (501/502) when cloud TTS is unavailable — treat as failure so UI uses browser voice.
+  // AVA intentionally has no browser/OpenAI fallback: one ElevenLabs voice keeps tone consistent.
   if (!blob || blob.size < 64 || contentType.includes("application/json") || contentType.includes("text/")) {
     throw new Error("Cloud TTS unavailable");
   }

@@ -106,7 +106,8 @@ const agents = createVoiceAgents({
 const drugOutput = await agents.drug("What is metformin?", { user: {}, language: "en" });
 assert.equal(drugOutput.mcpUsed, true);
 assert.equal(drugOutput.citations.length, 2);
-assert.match(capturedPrompt, /Retrieved via MCP/);
+assert.match(capturedPrompt, /Retrieved drug references/);
+assert.doesNotMatch(capturedPrompt, /MCP/i);
 assert.match(capturedPrompt, /RxNorm/);
 assert.match(capturedPrompt, /FDA label/);
 

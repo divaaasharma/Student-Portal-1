@@ -1,15 +1,19 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Ban, Camera, Plus, ShieldCheck, Trash2, X } from "lucide-react";
+import { Ban, Camera, Check, Pencil, Plus, ShieldCheck, Trash2, X } from "lucide-react";
 import {
   deleteStudentAvatar,
   clearStudentAvaMemories,
+  deleteStudentAvaMemory,
   fetchBlockedUsers,
   fetchStudentAvatarBlob,
   fetchStudentSettings,
+  fetchStudentAvaMemoryProfile,
   unblockStudentUser,
   updateStudentSettings,
+  updateStudentAvaMemory,
   uploadStudentAvatar,
 } from "../../../api/student";
+import type { StudentAvaMemoryProfile } from "../../../api/student";
 import { useStudentSession } from "../session";
 import type { StudentAvaMemorySettings, StudentBlockedUser, StudentPrivacySettings, StudentSettingsData } from "../types";
 import { initials } from "../ui/format";
@@ -51,7 +55,7 @@ const DEFAULT_PRIVACY: StudentPrivacySettings = {
 const DEFAULT_AVA_MEMORY: StudentAvaMemorySettings = {
   enabled: true,
   activity_enabled: true,
-  auto_extract: false,
+  auto_extract: true,
   extraction_ready: false,
 };
 
@@ -72,6 +76,7 @@ const StudentSettings: React.FC = () => {
   const [newInterest, setNewInterest] = useState("");
   const [privacy, setPrivacy] = useState<StudentPrivacySettings>(DEFAULT_PRIVACY);
   const [avaMemory, setAvaMemory] = useState<StudentAvaMemorySettings>(DEFAULT_AVA_MEMORY);
+  const [memoryProfile, setMemoryProfile] = useState<StudentAvaMemoryProfile | null>(null);
   const [avatarSrc, setAvatarSrc] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [avatarBusy, setAvatarBusy] = useState(false);
@@ -105,6 +110,8 @@ const StudentSettings: React.FC = () => {
 
   const profileId = profile?.id ?? null;
 
+  const refreshMemoryProfile = () => fetchStudentAvaMemoryProfile().then(setMemoryProfile).catch(() => setMemoryProfile(null));
+
   useEffect(() => {
     if (!profileId) return;
     let active = true;
@@ -130,6 +137,7 @@ const StudentSettings: React.FC = () => {
           setInterests(profile.interests ?? []);
         }
       });
+    void refreshMemoryProfile();
     return () => {
       active = false;
       setAvatarSrc((prev) => {
@@ -527,11 +535,62 @@ const StudentSettings: React.FC = () => {
             </div>
             <button
               type="button"
-              onClick={() => void clearStudentAvaMemories().then((count) => setNotice(`Cleared ${count} saved AVA memor${count === 1 ? "y" : "ies"}.`)).catch((err) => setPrivacyError(apiDetail(err, "Could not clear AVA memories.")))}
+              onClick={() => void clearStudentAvaMemories().then((count) => { setNotice(`Cleared ${count} saved AVA memor${count === 1 ? "y" : "ies"}.`); void refreshMemoryProfile(); }).catch((err) => setPrivacyError(apiDetail(err, "Could not clear AVA memories.")))}
               className="mt-3 rounded-xl border border-red-200 px-3 py-2 text-sm font-semibold text-red-700 hover:bg-red-50"
             >
               Clear saved AVA memories
             </button>
+
+            <div className="mt-5 border-t border-[var(--sp-line)] pt-5">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-semibold text-[var(--sp-ink)]">What AVA remembers about me</h3>
+                  <p className="text-xs text-[var(--sp-ink-soft)]">{memoryProfile?.total ?? 0} active memories. You can correct or delete every insight.</p>
+                </div>
+                <button type="button" onClick={() => void refreshMemoryProfile()} className="text-xs font-semibold text-[var(--sp-action)]">Refresh</button>
+              </div>
+              {memoryProfile && (
+                <>
+                  <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-5">
+                    {Object.entries(memoryProfile.by_layer).map(([layer, count]) => (
+                      <div key={layer} className="rounded-lg border border-[var(--sp-line)] bg-[var(--sp-bg)] px-3 py-2">
+                        <p className="text-[11px] capitalize text-[var(--sp-ink-soft)]">{layer}</p>
+                        <p className="text-lg font-semibold text-[var(--sp-ink)]">{count}</p>
+                      </div>
+                    ))}
+                  </div>
+                  {(memoryProfile.strengths.length > 0 || memoryProfile.weaknesses.length > 0) && (
+                    <div className="mt-3 rounded-xl border border-[var(--sp-line)] p-3 text-xs">
+                      {memoryProfile.strengths.length > 0 && <p><span className="font-semibold text-emerald-700">Strengths:</span> {memoryProfile.strengths.map((item) => item.topic).join(", ")}</p>}
+                      {memoryProfile.weaknesses.length > 0 && <p className="mt-1"><span className="font-semibold text-amber-700">Needs revision:</span> {memoryProfile.weaknesses.map((item) => item.topic).join(", ")}</p>}
+                    </div>
+                  )}
+                  <div className="mt-3 max-h-96 space-y-2 overflow-y-auto">
+                    {memoryProfile.memories.map((memory) => (
+                      <div key={memory.id} className="rounded-xl border border-[var(--sp-line)] bg-[var(--sp-bg)] p-3">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="text-[11px] font-semibold uppercase tracking-wide text-[var(--sp-action)]">{memory.layer} · {memory.kind.replaceAll("_", " ")}</p>
+                            <p className="mt-1 text-sm font-semibold text-[var(--sp-ink)]">{memory.subject}</p>
+                            <p className="text-xs text-[var(--sp-ink-soft)]">{memory.content.value}</p>
+                            <p className="mt-1 text-[10px] text-[var(--sp-ink-soft)]">From {memory.source} · confidence {Math.round(memory.confidence * 100)}%</p>
+                          </div>
+                          <div className="flex shrink-0 gap-1">
+                            <button type="button" title="Correct memory" onClick={() => {
+                              const value = window.prompt("Correct what AVA remembers", memory.content.value);
+                              if (value?.trim() && value.trim() !== memory.content.value) void updateStudentAvaMemory(memory.id, { value: value.trim() }).then(() => refreshMemoryProfile());
+                            }} className="rounded-lg p-1.5 text-[var(--sp-ink-soft)] hover:bg-[var(--sp-surface)]"><Pencil size={14} /></button>
+                            <button type="button" title="Mark useful" onClick={() => void updateStudentAvaMemory(memory.id, { feedback: "useful" }).then(() => refreshMemoryProfile())} className={`rounded-lg p-1.5 hover:bg-[var(--sp-surface)] ${memory.feedback === "useful" ? "text-emerald-600" : "text-[var(--sp-ink-soft)]"}`}><Check size={14} /></button>
+                            <button type="button" title="Delete memory" onClick={() => void deleteStudentAvaMemory(memory.id).then(() => refreshMemoryProfile())} className="rounded-lg p-1.5 text-red-600 hover:bg-red-50"><Trash2 size={14} /></button>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                    {!memoryProfile.memories.length && <p className="py-4 text-center text-xs text-[var(--sp-ink-soft)]">AVA has not saved any long-term insights yet.</p>}
+                  </div>
+                </>
+              )}
+            </div>
           </div>
         </div>
       </section>

@@ -47,15 +47,15 @@ function clampSpeed(value, fallback) {
   return Math.min(1.2, Math.max(0.7, n));
 }
 
-/** Calm tutor defaults: steady delivery, light style, slightly slower pace. */
+/** Professional tutor defaults: stable delivery with minimal dramatization. */
 export const ELEVENLABS_VOICE_SETTINGS = {
-  stability: clamp01(process.env.ELEVENLABS_STABILITY, 0.48),
-  similarity_boost: clamp01(process.env.ELEVENLABS_SIMILARITY ?? process.env.ELEVENLABS_SIMILARITY_BOOST, 0.75),
-  style: clamp01(process.env.ELEVENLABS_STYLE, 0.24),
+  stability: clamp01(process.env.ELEVENLABS_STABILITY, 0.72),
+  similarity_boost: clamp01(process.env.ELEVENLABS_SIMILARITY ?? process.env.ELEVENLABS_SIMILARITY_BOOST, 0.8),
+  style: clamp01(process.env.ELEVENLABS_STYLE, 0.08),
   use_speaker_boost: !/^(0|false|no|off)$/i.test(
     String(process.env.ELEVENLABS_SPEAKER_BOOST ?? "true").trim(),
   ),
-  speed: clampSpeed(process.env.ELEVENLABS_SPEED, 0.93),
+  speed: clampSpeed(process.env.ELEVENLABS_SPEED, 0.96),
 };
 
 export function elevenLabsConfigured() {

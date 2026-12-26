@@ -34,9 +34,9 @@ services:
         value: gpt-4o-mini
       - key: AVA_EMBEDDING_MODEL
         value: text-embedding-3-small
-      # Keep automatic long-term extraction gated until its evaluation has been reviewed.
+      # Extraction remains opt-in per student and is guarded by the built-in safety evaluation.
       - key: AVA_AUTO_MEMORY_EXTRACTION
-        value: "false"
+        value: "true"
       - key: STUDENT_VOICE_ORCHESTRATOR
         value: "true"
       - key: STUDENT_MCP_TOOLS

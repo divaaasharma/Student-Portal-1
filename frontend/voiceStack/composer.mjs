@@ -8,6 +8,14 @@ export function composeSpokenScript(verifiedOutputs, style) {
     return prepareForSpeech(sweetenLocalText(verifiedOutputs[0].text));
   }
   const merged = verifiedOutputs.map((row) => row.text).join("\n\n");
-  const trimmed = merged.slice(0, style.verbosity === "brief" ? 1200 : 2000);
+  const trimmed = truncateComplete(merged, style.verbosity === "brief" ? 2400 : 4000);
   return prepareForSpeech(sweetenLocalText(trimmed));
+}
+
+function truncateComplete(value, limit) {
+  const text = String(value || "").trim();
+  if (text.length <= limit) return text;
+  const excerpt = text.slice(0, limit + 1);
+  const boundary = Math.max(excerpt.lastIndexOf(". "), excerpt.lastIndexOf("! "), excerpt.lastIndexOf("? "), excerpt.lastIndexOf("\n"));
+  return `${(boundary >= Math.floor(limit * 0.55) ? excerpt.slice(0, boundary + 1) : text.slice(0, limit).replace(/\s+\S*$/, "")).trim()}…`;
 }
