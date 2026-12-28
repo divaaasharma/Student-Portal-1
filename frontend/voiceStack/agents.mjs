@@ -47,12 +47,15 @@ export function createVoiceAgents(deps) {
     },
 
     async quiz(utterance, ctx) {
+      // An explicitly named topic wins over saved gaps; the chosen topic is what gets graded.
       const topic =
+        utterance.match(/\b(?:quiz|test) me (?:on|about) ([^.?!]{2,80})/i)?.[1]?.trim() ||
+        ctx.gap_topics?.[0] ||
         ctx.weak_topics?.[0] ||
         ctx.interests?.[0] ||
         ctx.topic ||
-        utterance.replace(/quiz me on/i, "").trim() ||
         "today's topic";
+      if (ctx.quiz) ctx.quiz.topic = topic; // ctx is a shallow copy; this object is shared
       const text = await llmReply(
         `Create a single vivid clinical vignette question (no answer yet) on: ${topic}. Max 3 sentences.`,
         ctx.user,
@@ -63,7 +66,7 @@ export function createVoiceAgents(deps) {
     },
 
     async revision(utterance, ctx) {
-      const topic = ctx.weak_topics?.[0] || ctx.topic || utterance;
+      const topic = ctx.gap_topics?.[0] || ctx.weak_topics?.[0] || ctx.topic || utterance;
       return (
         (await llmReply(
           `Give 3 bullet revision facts a medical student should remember about: ${topic}. Very concise.`,
