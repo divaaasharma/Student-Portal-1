@@ -10,6 +10,7 @@ import {
   resolveBridgedStudentIdentity,
   rewriteUpstreamSetCookies,
 } from "./studentUpstreamAuth.mjs";
+import { signHs256TestToken } from "./studentUpstreamAccessTokenVerify.mjs";
 import { initStore, readStore, resolveStudentForUpstreamIdentity } from "./studentStore.mjs";
 
 test("normalizeLoginEmail lowercases and trims", () => {
@@ -62,7 +63,41 @@ test("parseUpstreamStudentIdentity requires user_id and email", () => {
   });
 });
 
-test("resolveBridgedStudentIdentity falls back to login JSON when auth/me is empty", () => {
+test("resolveBridgedStudentIdentity uses verified access tokens when configured", async () => {
+  const priorSecret = process.env.UPSTREAM_JWT_SECRET;
+  const priorIssuer = process.env.UPSTREAM_JWT_ISSUER;
+  process.env.UPSTREAM_JWT_SECRET = "resolve-test-secret";
+  process.env.UPSTREAM_JWT_ISSUER = "https://issuer.test";
+  try {
+    const token = signHs256TestToken(
+      {
+        iss: "https://issuer.test",
+        sub: "jwt-user-1",
+        email: "ada@college.edu",
+        user_type: "student",
+        exp: Math.floor(Date.now() / 1000) + 1800,
+      },
+      "resolve-test-secret",
+    );
+    const resolved = await resolveBridgedStudentIdentity({
+      loginEmail: "ada@college.edu",
+      loginOk: true,
+      loginJson: { access_token: token, token_type: "bearer" },
+      meOk: false,
+      meJson: { detail: "Not authenticated" },
+      accessToken: token,
+    });
+    assert.equal(resolved.source, "verified_access_token");
+    assert.equal(resolved.identity?.user_id, "jwt-user-1");
+  } finally {
+    if (priorSecret === undefined) delete process.env.UPSTREAM_JWT_SECRET;
+    else process.env.UPSTREAM_JWT_SECRET = priorSecret;
+    if (priorIssuer === undefined) delete process.env.UPSTREAM_JWT_ISSUER;
+    else process.env.UPSTREAM_JWT_ISSUER = priorIssuer;
+  }
+});
+
+test("resolveBridgedStudentIdentity falls back to login JSON when auth/me is empty", async () => {
   const loginEmail = "ada@college.edu";
   const loginJson = {
     user_id: "up-1",
@@ -70,12 +105,13 @@ test("resolveBridgedStudentIdentity falls back to login JSON when auth/me is emp
     user_type: "student",
     access_token: "secret-token-not-logged",
   };
-  const resolved = resolveBridgedStudentIdentity({
+  const resolved = await resolveBridgedStudentIdentity({
     loginEmail,
     loginOk: true,
     loginJson,
     meOk: false,
     meJson: { detail: "Not authenticated" },
+    accessToken: "",
   });
   assert.equal(resolved.source, "login_body");
   assert.equal(resolved.identity?.user_id, "up-1");

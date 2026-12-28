@@ -26,6 +26,7 @@ import {
   mountStudentApiRoutes,
 } from "./studentApiRoutes.mjs";
 
+import { authBridgeHealthBlock } from "./authBridgeConfig.mjs";
 import {
   bridgeUpstreamStudentLogin,
   sendProxyLoginResult,
@@ -95,6 +96,7 @@ app.get("/api/student-portal/health", (_req, res) => {
       moderation_ws: "/api/student/community/moderation/ws",
     },
     upstream,
+    auth_bridge: authBridgeHealthBlock(),
   });
 });
 
@@ -225,6 +227,9 @@ app.post("/auth/login", express.json({ limit: "1mb" }), async (req, res) => {
     return res.json(bridged.loginJson);
   }
 
+  if (bridged.rejectReason) {
+    console.info("[student-auth] bridge_reject", bridged.rejectReason);
+  }
   return sendProxyLoginResult(res, bridged);
 });
 
