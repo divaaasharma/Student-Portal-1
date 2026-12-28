@@ -862,6 +862,15 @@ export async function addClinicReminder(payload: { title: string; starts_at: str
   await apiClient.post("/api/student/research-companion/appointments", payload);
 }
 
+export type StudentAvaQuizSession = {
+  topic: string;
+  question_index: number;
+  total: number;
+  score: number;
+  stem: string;
+  options: string[];
+};
+
 export type StudentAvaReply = {
   text: string;
   tools_used: string[];
@@ -869,6 +878,8 @@ export type StudentAvaReply = {
   transcript?: string;
   citations?: Array<{ title: string; url: string | null }>;
   learning?: { weak_topics: string[] } | null;
+  quiz_session?: StudentAvaQuizSession | null;
+  workflow?: string | null;
   session_id?: string;
 };
 

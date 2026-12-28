@@ -1,6 +1,6 @@
 /** Specialist agents — each returns plain text (composer turns it into spoken script). */
 
-import { normalizeResearchQuery } from "../medicalSearch.mjs";
+import { resolveResearchQuery } from "../medicalSearch.mjs";
 import { drugFactsViaMcp, mcpToolsEnabled } from "../mcp/mcpClient.mjs";
 
 function pickStudyMaterial(store, userId, activeFiles = []) {
@@ -46,23 +46,8 @@ export function createVoiceAgents(deps) {
       return text || "I could not generate a tutor answer. Try rephrasing your question.";
     },
 
-    async quiz(utterance, ctx) {
-      // An explicitly named topic wins over saved gaps; the chosen topic is what gets graded.
-      const topic =
-        utterance.match(/\b(?:quiz|test) me (?:on|about) ([^.?!]{2,80})/i)?.[1]?.trim() ||
-        ctx.gap_topics?.[0] ||
-        ctx.weak_topics?.[0] ||
-        ctx.interests?.[0] ||
-        ctx.topic ||
-        "today's topic";
-      if (ctx.quiz) ctx.quiz.topic = topic; // ctx is a shallow copy; this object is shared
-      const text = await llmReply(
-        `Create a single vivid clinical vignette question (no answer yet) on: ${topic}. Max 3 sentences.`,
-        ctx.user,
-        ctx.language,
-        [],
-      );
-      return text || `Quiz on ${topic}: What is the most likely diagnosis and first-line management?`;
+    async quiz() {
+      return "Say “generate a quiz on …” for structured multiple-choice questions.";
     },
 
     async revision(utterance, ctx) {
@@ -120,20 +105,17 @@ export function createVoiceAgents(deps) {
     async research(utterance, ctx) {
       if (typeof buildResearchBrief === "function") {
         try {
-          const query = normalizeResearchQuery(utterance);
+          const query = resolveResearchQuery(utterance, ctx.conversationContext || { recent_turns: ctx.recent_turns });
           const result = await buildResearchBrief(query, "synthesis");
           const brief = result?.brief;
-          if (brief?.body && brief?.sources?.length) {
+          if (brief?.sources?.length) {
             const citations = brief.sources.slice(0, 5).map((source) => ({
               title: source.title,
               url: source.url,
             }));
-            const papers = brief.sources.slice(0, 5).map((source, index) => {
-              const date = source.published ? ` (${source.published})` : "";
-              return `${index + 1}. ${source.title}${date}`;
-            });
+            const papers = brief.sources.slice(0, 5).map((source, index) => formatPubMedLine(source, index + 1));
             return {
-              text: `${result.notice || `Retrieved ${papers.length} research papers.`}\n\n${papers.join("\n")}`,
+              text: `${result.notice || `Retrieved ${papers.length} PubMed record(s).`}\n\n${papers.join("\n\n")}`,
               mcpUsed: result?.retrieval?.pubmedVia === "mcp",
               citations,
               researchUsed: true,
@@ -200,6 +182,16 @@ export function createVoiceAgents(deps) {
       }
     },
   };
+}
+
+function formatPubMedLine(source, index) {
+  const pmid = source.pmid ? `PMID ${source.pmid}` : "";
+  const doi = source.doi ? `DOI ${source.doi}` : "";
+  const journal = source.journal ? source.journal : "";
+  const date = source.published || "";
+  const meta = [journal, date, pmid, doi].filter(Boolean).join(" · ");
+  const abstract = source.content ? `\nAbstract excerpt: ${String(source.content).slice(0, 280)}…` : "";
+  return `${index}. **${source.title}**\n${meta}\n${source.url}${abstract}`;
 }
 
 export async function runAgentsParallel(plan, ctx, agentNames, agentRegistry) {

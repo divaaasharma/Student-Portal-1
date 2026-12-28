@@ -41,11 +41,40 @@ const MEDICAL =
   /\b(?:diabet\w*|heart|cardiac|cardio\w*|kidney|renal|liver|hepat\w*|lung|pulmonary|asthma|pneumonia|brain|neuro\w*|cancer|infection|sepsis|antibiotic|vaccine|pharmac\w*|drug|medication|medicine|symptom|disease|diagnos\w*|clinical|patient|therap\w*|anemi\w*|blood|pathophysiolog\w*|hypertension|myocard\w*|ace inhibitors?|nsaids?|statins?|mbbs|usmle|healthcare|medical|medicine|gynecolog\w*|obstetr\w*|gynaec\w*|endometr\w*|fertility|reproductive)\b/i;
 
 const RESEARCH_INTENT =
-  /\b(?:research|papers?|pprs?|publications?|pubmed|evidence(?:-based)?|literature|journals?|citations?|sources?|studies|clinical trials?|randomi[sz]ed|rcts?|systematic reviews?|meta-?analys(?:is|es)|guidelines?|recent findings?|latest (?:findings?|studies|research))\b/i;
+  /\b(?:research|reserch|papers?|pprs?|publications?|pubmed|evidence(?:-based)?|literature|journals?|citations?|sources?|studies|clinical trials?|randomi[sz]ed|rcts?|systematic reviews?|meta-?analys(?:is|es)|guidelines?|recent findings?|latest (?:findings?|studies|research)|fetch)\b/i;
+
+const TYPO_FIXES = [
+  [/gynacalog\w*/gi, "gynecology"],
+  [/gynaecol\w*/gi, "gynecology"],
+  [/gynecol\w*/gi, "gynecology"],
+  [/obgyn/gi, "obstetrics gynecology"],
+  [/reserch/gi, "research"],
+  [/pprs\b/gi, "papers"],
+  [/gynac\w*/gi, "gynecology"],
+];
+
+/** Common chat typos before PubMed search / medical gate. */
+export function fixMedicalTypos(raw) {
+  let text = String(raw || "");
+  for (const [pattern, replacement] of TYPO_FIXES) text = text.replace(pattern, replacement);
+  return text;
+}
+
+function finalizeResearchTopic(topic) {
+  const cleaned = String(topic || "")
+    .replace(/\b(?:from|using|in)\s+PubMed\b.*$/i, "")
+    .replace(/\b(?:help me(?: with that)?|with that|right now|today|please|thanks)\b.*$/gi, "")
+    .replace(/\b(please|recent|latest|tell me|can you|could you|give me|show me|find me|u)\b/gi, " ")
+    .replace(/^from\s+PubMed\b.*$/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (/^(research|papers?|pprs|pubmed|literature|recent)$/i.test(cleaned)) return "";
+  return cleaned;
+}
 
 /** Turn chatty AVA questions into a PubMed-friendly search string. */
 export function normalizeResearchQuery(raw) {
-  const text = String(raw || "")
+  const text = fixMedicalTypos(String(raw || ""))
     .replace(/\b(?:pomed|pub\s+med)\b/gi, "PubMed")
     .replace(/\s+/g, " ")
     .trim();
@@ -58,30 +87,44 @@ export function normalizeResearchQuery(raw) {
       .split(/[.!?]+/)
       .map((part) => part.trim())
       .find((part) => part && MEDICAL.test(part) && !RESEARCH_INTENT.test(part));
-    if (topicSentence) return topicSentence.replace(/^(?:and|also)\s+/i, "").trim();
+    if (topicSentence) return finalizeResearchTopic(topicSentence.replace(/^(?:and|also)\s+/i, "").trim());
     const onMatches = [...text.matchAll(/\bon\s+([a-z][a-z0-9\s\-/]{2,80})/gi)];
     const topic =
       onMatches.at(-1)?.[1]?.trim()
-      || text.match(/\b(?:papers?|pprs?|literature|research)\s+(?:on\s+)?([a-z][a-z0-9\s\-/]{2,80})/i)?.[1]?.trim()
+      || text.match(/\b(?:papers?|pprs?|literature|research|reserch)\s+(?:on\s+)?([a-z][a-z0-9\s\-/]{2,80})/i)?.[1]?.trim()
+      || text.match(/\bon\s+recent\s+([a-z][a-z0-9\s\-/]{2,80})/i)?.[1]?.trim()
       || text.match(/\b(?:about|regarding)\s+([a-z][a-z0-9\s\-/]{2,80})/i)?.[1]?.trim();
-    if (topic) return topic
-      .replace(/\b(?:from|using|in)\s+PubMed\b.*$/i, "")
-      .replace(/\b(?:right now|today|please)\b.*$/i, "")
-      .replace(/\b(please|recent|latest|tell me|can you|could you|give me|show me|find me|u)\b/gi, "")
-      .replace(/^from\s+PubMed\b.*$/i, "")
-      .replace(/\s+/g, " ")
-      .trim() || text;
+    if (topic) return finalizeResearchTopic(topic) || finalizeResearchTopic(text);
   }
-  return text;
+  return finalizeResearchTopic(text);
 }
 
-function isMedicalQuery(query) {
-  const text = String(query || "").toLowerCase().replace(/\s+/g, " ").trim();
+const GENERIC_RESEARCH_TOPIC = /^(research|papers?|pprs|pubmed|literature|recent)$/i;
+
+function isMedicalQuery(query, rawUtterance = query) {
+  const text = fixMedicalTypos(String(query || "")).toLowerCase().replace(/\s+/g, " ").trim();
+  const raw = fixMedicalTypos(String(rawUtterance || "")).toLowerCase();
   if (!text) return false;
   if (/^(?:hi|hello|hey|thanks|thank you)[.!? ]*$/i.test(text)) return false;
   if (CLINICAL.test(text) || MEDICAL.test(text)) return true;
-  if (RESEARCH_INTENT.test(text) && MEDICAL.test(normalizeResearchQuery(text))) return true;
+  const normalized = normalizeResearchQuery(rawUtterance);
+  if (RESEARCH_INTENT.test(raw) && MEDICAL.test(normalized)) return true;
   return false;
+}
+
+/** PubMed query for AVA research turns; reuses prior user topic when the latest line is only “fetch papers”. */
+export function resolveResearchQuery(utterance, conversationContext = null) {
+  const raw = fixMedicalTypos(String(utterance || "").trim());
+  let query = normalizeResearchQuery(raw);
+  if (query && isMedicalQuery(query, raw) && !GENERIC_RESEARCH_TOPIC.test(query)) return query;
+  const turns = conversationContext?.recentTurns || conversationContext?.recent_turns || [];
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    const turn = turns[i];
+    if (turn?.role !== "user") continue;
+    const prior = normalizeResearchQuery(turn.content);
+    if (prior && isMedicalQuery(prior, turn.content) && !GENERIC_RESEARCH_TOPIC.test(prior)) return prior;
+  }
+  return query;
 }
 
 function hostAllowed(url) {
@@ -269,6 +312,10 @@ function publicSource(source) {
     title: source.title || "Medical source",
     url: source.url,
     published: source.published || null,
+    pmid: source.pmid || null,
+    journal: source.journal || null,
+    authors: source.authors || null,
+    doi: source.doi || null,
   };
 }
 
@@ -510,11 +557,16 @@ function emptyResearch(accepted, notice, query, mode) {
 
 export async function buildResearchBrief(rawQuery, rawMode) {
   const mode = rawMode === "protocol" ? "protocol" : "synthesis";
-  const query = normalizeResearchQuery(rawQuery);
+  const query = resolveResearchQuery(rawQuery);
   if (!query) return emptyResearch(false, "Enter a medical research question.", "", mode);
   if (query.length > MAX_QUERY_CHARS) return emptyResearch(false, "That question is too long.", query, mode);
-  if (!isMedicalQuery(query)) {
-    return emptyResearch(false, "This feature only answers medical and healthcare questions.", query, mode);
+  if (!isMedicalQuery(query, rawQuery)) {
+    return emptyResearch(
+      false,
+      "Add a medical topic (for example gynecology, cardiology, or diabetes) so I can search PubMed.",
+      query,
+      mode,
+    );
   }
 
   const retrieved = await retrieveMedicalSources(query);

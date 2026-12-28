@@ -12,6 +12,7 @@ import {
   speakStudentAva,
   uploadLectureNotes,
   type LectureNoteSummary,
+  type StudentAvaQuizSession,
   type StudentAvaReply,
 } from "../../../api/student";
 import {
@@ -156,6 +157,7 @@ const StudentAva: React.FC = () => {
   const [sessions, setSessions] = useState<AvaChatSession[]>([]);
   const [activeId, setActiveId] = useState(newAvaId);
   const [storeReady, setStoreReady] = useState(false);
+  const [liveQuiz, setLiveQuiz] = useState<StudentAvaQuizSession | null>(null);
   const lectureInput = useRef<HTMLInputElement | null>(null);
   const uploadedNames = useRef<string[]>([]);
   const recorder = useRef<MediaRecorder | null>(null);
@@ -405,6 +407,7 @@ const StudentAva: React.FC = () => {
       const reply = await sendStudentAva(text, token, uploadedNames.current, language, activeId);
       const messageId = push("assistant", citedReply(reply));
       setPending(reply.pending_confirmation);
+      setLiveQuiz(reply.quiz_session ?? null);
       finishSpokenTurn(messageId, reply.text);
     } catch (err) {
       voice.dismissLive();
@@ -439,6 +442,7 @@ const StudentAva: React.FC = () => {
       const assistantText = sheet ? `${sheet}\n\n${citedReply(reply)}` : citedReply(reply);
       const messageId = push("assistant", assistantText);
       setPending(reply.pending_confirmation);
+      setLiveQuiz(reply.quiz_session ?? null);
       finishSpokenTurn(messageId, reply.text);
     } catch (err) {
       voice.dismissLive();
@@ -764,6 +768,28 @@ const StudentAva: React.FC = () => {
             )
           ))}
         </div>
+        {liveQuiz && (
+          <div className="border-t border-[var(--sp-line)] bg-[var(--sp-bg)] px-4 py-3">
+            <p className="text-xs font-semibold uppercase tracking-wide text-[var(--sp-action)]">
+              Quiz · {liveQuiz.topic} ({liveQuiz.question_index + 1}/{liveQuiz.total}) · Score {liveQuiz.score}
+            </p>
+            <p className="mt-2 text-sm font-medium text-[var(--sp-ink)]">{liveQuiz.stem}</p>
+            <div className="mt-3 grid gap-2 sm:grid-cols-2">
+              {liveQuiz.options.map((option, index) => (
+                <button
+                  key={`${liveQuiz.question_index}-${index}`}
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void send(String.fromCharCode(65 + index))}
+                  className="rounded-xl border border-[var(--sp-line)] bg-[var(--sp-surface)] px-3 py-2.5 text-left text-sm text-[var(--sp-ink)] hover:border-[var(--sp-action)] disabled:opacity-50"
+                >
+                  <span className="font-semibold">{String.fromCharCode(65 + index)}.</span> {option}
+                </button>
+              ))}
+            </div>
+            <p className="mt-2 text-xs text-[var(--sp-ink-soft)]">Answers are revealed after you pick A–D.</p>
+          </div>
+        )}
         {pending && (
           <div className="flex flex-wrap items-center gap-2 border-t border-[var(--sp-line)] bg-[var(--sp-bg)] px-4 py-3">
             <p className="min-w-0 flex-1 text-sm text-[var(--sp-ink)]">{pending.summary}</p>

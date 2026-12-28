@@ -19,7 +19,7 @@ Return only JSON.`;
 
 const ALLOWED_AGENTS = new Set(["tutor", "quiz", "revision", "drug", "research", "case", "planner", "document"]);
 const DRUG_QUERY = /\b(drug|dose|interaction|fda|rxnorm|pharmacology|metformin|lisinopril|aspirin|amoxicillin|atorvastatin|amlodipine|omeprazole|warfarin|heparin|insulin)\b|\b\w+(?:mab|nib|olol|pril|sartan|statin|mycin|cillin)\b/i;
-const RESEARCH_QUERY = /\b(research|papers?|pprs?|publications?|pub\s*med|pomed|evidence(?:-based)?|literature|journals?|citations?|sources?|studies|clinical trials?|randomi[sz]ed|rcts?|systematic reviews?|meta-?analys(?:is|es)|guidelines?|recent findings?|latest findings?)\b/i;
+const RESEARCH_QUERY = /\b(research|papers?|pprs?|publications?|pub\s*med|pom?ed|evidence(?:-based)?|literature|journals?|citations?|sources?|studies|clinical trials?|randomi[sz]ed|rcts?|systematic reviews?|meta-?analys(?:is|es)|guidelines?|recent findings?|latest findings?|real-?world\s+research)\b/i;
 const DOCUMENT_QUERY = /\b(this|that|the|my|uploaded|attached)\s+(document|pdf|file|paper|notes?|slides?|lecture)\b|\bfrom (?:my|the|this|that) (?:notes?|slides?|document|pdf|file)\b/i;
 
 function documentRequested(plan, brief) {
