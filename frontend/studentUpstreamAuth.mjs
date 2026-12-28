@@ -3,6 +3,7 @@
  * Never mints a session from HTTP status alone ΓÇö confirms identity via /auth/me.
  */
 import { loginPayload, resolveStudentForUpstreamIdentity } from "./studentStore.mjs";
+import { verifyUpstreamAccessToken } from "./studentUpstreamAccessTokenVerify.mjs";
 import { logBridgeReject, logBridgeStage } from "./studentUpstreamAuthLog.mjs";
 
 export function normalizeLoginEmail(email) {
@@ -109,24 +110,101 @@ function isCaptchaChallengePayload(loginJson, loginText) {
   return String(loginText || "").toLowerCase().includes("captcha");
 }
 
+/** Decode JWT payload segments without verifying a signature (tests/diagnostics only). */
+export function parseAccessTokenClaims(accessToken) {
+  const token = String(accessToken || "").trim();
+  const parts = token.split(".");
+  if (parts.length < 2) return null;
+  try {
+    const segment = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const padded = segment + "=".repeat((4 - (segment.length % 4)) % 4);
+    const json = Buffer.from(padded, "base64").toString("utf8");
+    const payload = JSON.parse(json);
+    return payload && typeof payload === "object" ? payload : null;
+  } catch {
+    return null;
+  }
+}
+
+export function identityFromAccessTokenClaims(claims, loginEmail) {
+  if (!claims || typeof claims !== "object") return null;
+  const roles = Array.isArray(claims.roles)
+    ? claims.roles.map((role) => String(role).trim().toLowerCase())
+    : [];
+  const userType =
+    String(claims.user_type || claims.role || "").trim().toLowerCase() ||
+    (roles.includes("student") ? "student" : "");
+  return parseUpstreamStudentIdentity({
+    user_id: claims.sub || claims.user_id || claims.id,
+    email: claims.email || claims.preferred_username || claims.username,
+    user_type: userType,
+    profile_id: claims.profile_id,
+    name: claims.name || claims.full_name,
+  });
+}
+
 /**
- * Prefer verified /auth/me identity; fall back to upstream login JSON when login was 2xx
- * but server-side /auth/me cannot be read (common with cookie-only upstream sessions).
+ * Prefer upstream /auth/me (cookie session), then login JSON from the authenticated login
+ * response, then cryptographically verified access-token claims when configured.
  */
-export function resolveBridgedStudentIdentity({ loginEmail, loginOk, loginJson, meOk, meJson }) {
+export async function resolveBridgedStudentIdentity({
+  loginEmail,
+  loginOk,
+  loginJson,
+  meOk,
+  meJson,
+  accessToken,
+}) {
   const fromMe = meOk ? parseUpstreamStudentIdentity(meJson) : null;
   if (fromMe && identityMatchesLoginEmail(fromMe, loginEmail)) {
-    return { identity: fromMe, source: "auth_me" };
+    return { identity: fromMe, source: "auth_me", tokenVerification: null };
   }
 
-  if (!loginOk || !loginJson) return { identity: null, source: "none" };
+  if (!loginOk) return { identity: null, source: "none", tokenVerification: null };
 
-  const fromLogin = parseUpstreamStudentIdentity(loginJson);
-  if (fromLogin && identityMatchesLoginEmail(fromLogin, loginEmail)) {
-    return { identity: fromLogin, source: meOk ? "login_body_after_me_mismatch" : "login_body" };
+  if (loginJson) {
+    const fromLogin = parseUpstreamStudentIdentity(loginJson);
+    if (fromLogin && identityMatchesLoginEmail(fromLogin, loginEmail)) {
+      return {
+        identity: fromLogin,
+        source: meOk ? "login_body_after_me_mismatch" : "login_body",
+        tokenVerification: null,
+      };
+    }
   }
 
-  return { identity: null, source: "none" };
+  const verification = await verifyUpstreamAccessToken(accessToken, loginEmail);
+  if (verification.status === "verified") {
+    const fromToken = identityFromAccessTokenClaims(verification.claims, loginEmail);
+    if (fromToken && identityMatchesLoginEmail(fromToken, loginEmail)) {
+      return {
+        identity: fromToken,
+        source: "verified_access_token",
+        tokenVerification: verification,
+      };
+    }
+    return {
+      identity: null,
+      source: "none",
+      tokenVerification: { status: "failed", reason: "claims_missing_identity" },
+    };
+  }
+
+  return {
+    identity: null,
+    source: "none",
+    tokenVerification: verification.status === "failed" ? verification : null,
+  };
+}
+
+function proxyBridgeResult({
+  status,
+  text,
+  contentType = "application/json; charset=utf-8",
+  setCookies = [],
+  rejectReason = "",
+}) {
+  return { kind: "proxy", status, text, contentType, setCookies, rejectReason };
 }
 
 function upstreamFetchHeaders(upstream, upstreamHost, extra = {}) {
@@ -137,6 +215,15 @@ function upstreamFetchHeaders(upstream, upstreamHost, extra = {}) {
     accept: "application/json",
     ...extra,
   };
+}
+
+/** Upstream /auth/me is cookie-session only; Authorization triggers a hard rejection. */
+function upstreamAuthMeHeaders(upstream, upstreamHost, cookieHeader, req) {
+  const extra = {};
+  const clientTz = String(req?.headers?.["x-client-timezone"] || "").trim();
+  if (clientTz) extra["X-Client-Timezone"] = clientTz;
+  if (cookieHeader) extra.cookie = cookieHeader;
+  return upstreamFetchHeaders(upstream, upstreamHost, extra);
 }
 
 /**
@@ -153,11 +240,15 @@ export async function bridgeUpstreamStudentLogin(req, { upstream, upstreamHost }
 
   let loginResponse;
   try {
+    const loginHeaders = upstreamFetchHeaders(upstream, upstreamHost, {
+      "content-type": "application/json",
+    });
+    const clientTz = String(req?.headers?.["x-client-timezone"] || "").trim();
+    if (clientTz) loginHeaders["X-Client-Timezone"] = clientTz;
+
     loginResponse = await fetch(`${upstream}/auth/login`, {
       method: "POST",
-      headers: upstreamFetchHeaders(upstream, upstreamHost, {
-        "content-type": "application/json",
-      }),
+      headers: loginHeaders,
       body: JSON.stringify(loginBody),
     });
   } catch (err) {
@@ -186,19 +277,39 @@ export async function bridgeUpstreamStudentLogin(req, { upstream, upstreamHost }
     hasAccessToken: Boolean(loginAccessToken),
   });
 
+  if (loginResponse.ok) {
+    logBridgeStage("upstream_login_success", {
+      setCookieCount: setCookies.length,
+      hasAccessToken: Boolean(loginAccessToken),
+    });
+  }
+
   if (!loginResponse.ok) {
+    if (loginResponse.status === 429) {
+      logBridgeReject("upstream_login_rate_limited", { status: loginResponse.status });
+      return proxyBridgeResult({
+        status: 429,
+        text: JSON.stringify({
+          detail: "Too many sign-in attempts. Wait a moment and try again.",
+        }),
+        setCookies: rewrittenCookies,
+        rejectReason: "upstream_login_rate_limited",
+      });
+    }
     if (isCaptchaChallengePayload(loginJson, loginText)) {
       logBridgeReject("upstream_login_captcha", { status: loginResponse.status });
     } else {
       logBridgeReject("upstream_login_denied", { status: loginResponse.status });
     }
-    return {
-      kind: "proxy",
+    return proxyBridgeResult({
       status: loginResponse.status,
       text: loginText,
       contentType: loginContentType,
       setCookies: rewrittenCookies,
-    };
+      rejectReason: isCaptchaChallengePayload(loginJson, loginText)
+        ? "upstream_login_captcha"
+        : "upstream_login_denied",
+    });
   }
 
   if (!setCookies.length && !loginAccessToken) {
@@ -206,32 +317,29 @@ export async function bridgeUpstreamStudentLogin(req, { upstream, upstreamHost }
       status: loginResponse.status,
       responseKind: responseKind(loginContentType, loginText),
     });
-    return {
-      kind: "proxy",
+    return proxyBridgeResult({
       status: 401,
       text: JSON.stringify({ detail: "Invalid credentials." }),
-      contentType: "application/json; charset=utf-8",
       setCookies: rewrittenCookies,
-    };
+      rejectReason: "upstream_login_missing_session",
+    });
   }
 
   const cookieHeader = cookieHeaderFromSetCookies(setCookies);
-  const meHeaders = upstreamFetchHeaders(upstream, upstreamHost, {
-    ...(cookieHeader ? { cookie: cookieHeader } : {}),
-    ...(loginAccessToken ? { authorization: `Bearer ${loginAccessToken}` } : {}),
-  });
 
   logBridgeStage("upstream_me_start", {
     cookieCount: setCookies.length,
-    authMode: loginAccessToken ? (cookieHeader ? "cookie_and_bearer" : "bearer") : "cookie",
+    authMode: cookieHeader ? "cookie" : "none",
   });
 
-  let meResponse;
+  let meResponse = null;
   try {
-    meResponse = await fetch(`${upstream}/auth/me`, {
-      method: "GET",
-      headers: meHeaders,
-    });
+    if (cookieHeader) {
+      meResponse = await fetch(`${upstream}/auth/me`, {
+        method: "GET",
+        headers: upstreamAuthMeHeaders(upstream, upstreamHost, cookieHeader, req),
+      });
+    }
   } catch (err) {
     console.error("upstream auth/me unreachable", err.message);
     logBridgeReject("upstream_me_unreachable");
@@ -244,20 +352,34 @@ export async function bridgeUpstreamStudentLogin(req, { upstream, upstreamHost }
     };
   }
 
-  const meText = await meResponse.text();
-  const meContentType = meResponse.headers.get("content-type");
-  const meJson = parseJsonBody(meText, meContentType);
-  const resolved = resolveBridgedStudentIdentity({
+  const meOk = Boolean(meResponse?.ok);
+  const meText = meResponse ? await meResponse.text() : "";
+  const meContentType = meResponse?.headers?.get("content-type") || "";
+  const meJson = meOk ? parseJsonBody(meText, meContentType) : parseJsonBody(meText, meContentType);
+
+  if (meOk) {
+    logBridgeStage("upstream_me_success", {
+      responseKind: responseKind(meContentType, meText),
+    });
+  } else if (cookieHeader) {
+    logBridgeStage("upstream_me_denied", {
+      status: meResponse?.status || 0,
+      responseKind: responseKind(meContentType, meText),
+    });
+  }
+
+  const resolved = await resolveBridgedStudentIdentity({
     loginEmail: email,
     loginOk: loginResponse.ok,
     loginJson,
-    meOk: meResponse.ok,
+    meOk,
     meJson,
+    accessToken: loginAccessToken,
   });
   const identity = resolved.identity;
 
   logBridgeStage("upstream_me_response", {
-    status: meResponse.status,
+    status: meResponse?.status || 0,
     responseKind: responseKind(meContentType, meText),
     identityParsed: Boolean(identity),
     identitySource: resolved.source,
@@ -265,49 +387,56 @@ export async function bridgeUpstreamStudentLogin(req, { upstream, upstreamHost }
   });
 
   if (!identity) {
-    logBridgeReject(
-      !meResponse.ok && !loginAccessToken && !setCookies.length
-        ? "upstream_me_denied"
-        : "upstream_identity_unresolved",
-      {
-        status: meResponse.status,
-        responseKind: responseKind(meContentType, meText),
-        meOk: meResponse.ok,
-      },
-    );
-    return {
-      kind: "proxy",
+    if (resolved.tokenVerification?.status === "failed") {
+      logBridgeStage("identity_verification_failed", {
+        reason: resolved.tokenVerification.reason,
+      });
+    }
+    const loginIdentity = parseUpstreamStudentIdentity(loginJson);
+    let rejectReason = "upstream_identity_unresolved";
+    if (resolved.tokenVerification?.status === "failed") {
+      rejectReason = "identity_verification_failed";
+    } else if (cookieHeader && !meOk && !loginIdentity) {
+      rejectReason = "upstream_me_denied";
+    }
+    logBridgeReject(rejectReason, {
+      status: meResponse?.status || 0,
+      responseKind: responseKind(meContentType, meText),
+      meOk,
+    });
+    return proxyBridgeResult({
       status: 401,
       text: JSON.stringify({ detail: "Invalid credentials." }),
-      contentType: "application/json; charset=utf-8",
       setCookies: rewrittenCookies,
-    };
+      rejectReason,
+    });
   }
 
   if (String(identity.user_type || "").trim() && identity.user_type !== "student") {
     logBridgeReject("upstream_not_student", { userType: identity.user_type });
-    return {
-      kind: "proxy",
+    return proxyBridgeResult({
       status: 403,
       text: JSON.stringify({ detail: "This portal is for student accounts only." }),
-      contentType: "application/json; charset=utf-8",
       setCookies: rewrittenCookies,
-    };
+      rejectReason: "upstream_not_student",
+    });
   }
 
   if (!identityMatchesLoginEmail(identity, email)) {
     logBridgeReject("upstream_email_mismatch");
-    return {
-      kind: "proxy",
+    return proxyBridgeResult({
       status: 401,
       text: JSON.stringify({ detail: "Invalid credentials." }),
-      contentType: "application/json; charset=utf-8",
       setCookies: rewrittenCookies,
-    };
+      rejectReason: "upstream_email_mismatch",
+    });
   }
 
   const localUser = resolveStudentForUpstreamIdentity(identity);
-  logBridgeStage("bridge_success", { authSource: localUser.auth_source || "upstream" });
+  logBridgeStage("bridge_success", {
+    authSource: localUser.auth_source || "upstream",
+    identitySource: resolved.source,
+  });
   return {
     kind: "success",
     user: localUser,
