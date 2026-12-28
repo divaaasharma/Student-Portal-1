@@ -41,6 +41,7 @@
     "preview": "vite preview",
     "test:pins": "node messagePins.test.mjs",
     "test:voice": "node voiceStack/voiceStack.test.mjs",
+    "test:workflow": "node voiceStack/workflow.test.mjs",
     "test:ava-memory": "node avaMemory.test.mjs",
     "test:ava-long-memory": "node avaLongTermMemory.test.mjs",
     "test:e2e": "node e2e-portal.mjs",

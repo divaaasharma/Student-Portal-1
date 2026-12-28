@@ -50,7 +50,8 @@ const orchestratedResearch = await handleOrchestratedTurn({
   },
 });
 assert.deepEqual(orchestratedResearch.plan.agents, ["research"]);
-assert.match(orchestratedResearch.text, /Recent cardiology paper \(2026 Dec\)/i);
+assert.match(orchestratedResearch.text, /Recent cardiology paper/i);
+assert.match(orchestratedResearch.text, /Retrieved from PubMed/i);
 assert.equal(orchestratedResearch.citations[0]?.url, "https://pubmed.ncbi.nlm.nih.gov/12345678/");
 
 const recalledResearch = await handleOrchestratedTurn({

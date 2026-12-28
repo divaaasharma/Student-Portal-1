@@ -3398,6 +3398,8 @@ export function mountStudentApiRoutes(app) {
         const reply = avaReply(orchestrated.text, orchestrated.tools_used, {
           citations: orchestrated.citations || [],
           learning: orchestrated.learning || null,
+          quiz_session: orchestrated.quiz_session || null,
+          workflow: orchestrated.workflow || null,
           session_id: sessionId,
         });
         await appendAvaMessage(user.user_id, sessionId, "assistant", reply.text, { channel: "chat", tools_used: reply.tools_used });
@@ -3463,6 +3465,8 @@ export function mountStudentApiRoutes(app) {
             reply = avaReply(orchestrated.text, orchestrated.tools_used, {
               citations: orchestrated.citations || [],
               learning: orchestrated.learning || null,
+              quiz_session: orchestrated.quiz_session || null,
+              workflow: orchestrated.workflow || null,
             });
           } else {
             const llm = await llmReply(transcript, user, language, activeFiles, conversationContext);

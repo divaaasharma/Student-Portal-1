@@ -1,8 +1,16 @@
 import { buildVoiceContext, composerStyle, routerBrief } from "./contextBuilder.mjs";
 import { routeVoiceTurn } from "./router.mjs";
 import { createVoiceAgents, runAgentsParallel } from "./agents.mjs";
-import { verifyAgentOutputs } from "./verifier.mjs";
+import { verifyAgentOutputs, validateWorkflowReply } from "./verifier.mjs";
 import { composeSpokenScript } from "./composer.mjs";
+import { detectWorkflow, extractQuizTopic, parseQuizAnswer, publicQuizSession } from "./workflow.mjs";
+import {
+  formatQuizFeedback,
+  formatQuizIntro,
+  generateQuizQuestions,
+  gradeQuizAnswer,
+  startQuizSession,
+} from "./quizSession.mjs";
 
 export function voiceOrchestratorEnabled() {
   const flag = (process.env.STUDENT_VOICE_ORCHESTRATOR ?? "true").trim().toLowerCase();
@@ -13,16 +21,6 @@ function legacyLearningState(store, userId) {
   if (!store.voice_learning) store.voice_learning = {};
   if (!store.voice_learning[userId]) store.voice_learning[userId] = { topics: {}, cards: [], active_quiz: null };
   return store.voice_learning[userId];
-}
-
-function parseEvaluation(text) {
-  const match = String(text || "").match(/\{[\s\S]*\}/);
-  try {
-    const row = JSON.parse(match?.[0] || "{}");
-    return { correct: Boolean(row.correct), feedback: String(row.feedback || "").trim() };
-  } catch {
-    return { correct: false, feedback: "Let’s review that concept once more." };
-  }
 }
 
 function updateMastery(learning, topic, correct) {
@@ -97,30 +95,101 @@ export async function handleOrchestratedTurn({
       learning: { weak_topics: [] },
     };
   }
-  const looksLikeCommand = /\b(quiz|test me|revise|flashcard|briefing|explain|what|why|how|stop|cancel)\b/i.test(utterance);
-  if (learning.active_quiz && !looksLikeCommand) {
-    const active = learning.active_quiz;
-    const raw = await deps.llmReply(
-      `Judge this medical-student answer. Question: ${active.question}\nStudent answer: ${utterance}\nReturn JSON only: {"correct":boolean,"feedback":"one short teaching sentence"}.`,
-      user, language, [],
-    );
-    const result = parseEvaluation(raw);
-    updateMastery(learning, active.topic, result.correct);
+  const workflow = detectWorkflow(utterance, { activeQuiz: learning.active_quiz });
+  if (workflow.clearQuiz && learning.active_quiz) {
     learning.active_quiz = null;
     if (typeof deps.saveAvaLearning === "function") await deps.saveAvaLearning(user.user_id, learning);
     else deps.writeStore?.(store);
-    // Same pipeline as deck quizzes, so voice answers open and close gaps too.
-    await deps.logQuizAnswer?.(active.topic, result.correct);
+  }
+
+  if (workflow.id === "quiz_answer" && learning.active_quiz?.phase === "asking") {
+    const session = learning.active_quiz;
+    const question = session.questions?.[session.current_index || 0];
+    const chosen = parseQuizAnswer(utterance, question);
+    if (chosen == null) {
+      return {
+        text: "Pick A, B, C, or D for the current question, or say “cancel quiz” to switch tasks.",
+        citations: [],
+        quiz_session: publicQuizSession(session),
+        tools_used: ["orchestrator", "quiz"],
+        workflow: workflow.id,
+        metrics: { claims_checked: 0, abstain: false },
+        agents: [],
+        learning: { weak_topics: [] },
+      };
+    }
+    const graded = gradeQuizAnswer(session, chosen);
+    updateMastery(learning, session.topic, graded.feedback.correct);
+    await deps.logQuizAnswer?.(session.topic, graded.feedback.correct);
+    if (graded.done) {
+      learning.active_quiz = null;
+    } else {
+      learning.active_quiz = graded.session;
+    }
+    if (typeof deps.saveAvaLearning === "function") await deps.saveAvaLearning(user.user_id, learning);
+    else deps.writeStore?.(store);
+    const text = graded.summary
+      ? `${formatQuizFeedback(graded.feedback, null)}\n\n${graded.summary}`
+      : formatQuizFeedback(graded.feedback, graded.session);
     return {
-      text: `${result.correct ? "Correct." : "Not quite."} ${result.feedback} Say “quiz me” for the next question.`,
+      text,
       citations: [],
-      tools_used: ["orchestrator", "quiz", "mastery", "spaced-repetition", "verifier"],
+      quiz_session: publicQuizSession(learning.active_quiz),
+      tools_used: ["orchestrator", "quiz", "mastery"],
+      workflow: workflow.id,
       metrics: { claims_checked: 1, abstain: false },
-      agents: [],
-      learning: { weak_topics: Object.entries(learning.topics).sort((a, b) => a[1].mastery - b[1].mastery).slice(0, 3).map(([topic]) => topic) },
+      agents: [{ agent: "quiz", text }],
+      learning: {
+        weak_topics: Object.entries(learning.topics)
+          .sort((a, b) => a[1].mastery - b[1].mastery)
+          .slice(0, 3)
+          .map(([topic]) => topic),
+      },
     };
   }
+
+  if (workflow.id === "quiz_start") {
+    const topic =
+      workflow.topic ||
+      extractQuizTopic(utterance) ||
+      ctx.gap_topics?.[0] ||
+      ctx.weak_topics?.[0] ||
+      planTopicFromUtterance(utterance) ||
+      "general pathology";
+    const questions = await generateQuizQuestions(topic, chatJson);
+    if (!questions?.length) {
+      return {
+        text: "I could not build structured MCQs right now. Try again or narrow the topic, for example: quiz on nephrotic syndrome.",
+        citations: [],
+        tools_used: ["orchestrator", "quiz"],
+        workflow: workflow.id,
+        metrics: { claims_checked: 0, abstain: true },
+        agents: [],
+        learning: { weak_topics: [] },
+      };
+    }
+    learning.active_quiz = startQuizSession(topic, questions);
+    if (typeof deps.saveAvaLearning === "function") await deps.saveAvaLearning(user.user_id, learning);
+    else deps.writeStore?.(store);
+    const intro = formatQuizIntro(learning.active_quiz);
+    const first = learning.active_quiz.questions[0];
+    return {
+      text: `${intro}\n\nQuestion 1 of ${learning.active_quiz.questions.length}:\n${first.stem}`,
+      citations: [],
+      quiz_session: publicQuizSession(learning.active_quiz),
+      tools_used: ["orchestrator", "quiz", "verifier"],
+      workflow: workflow.id,
+      metrics: { claims_checked: questions.length, abstain: false },
+      agents: [{ agent: "quiz", text: first.stem }],
+      learning: { weak_topics: [] },
+    };
+  }
+
   const plan = await routeVoiceTurn(utterance, routerBrief(ctx), chatJson);
+  if (workflow.exclusive && workflow.agents?.length) {
+    plan.agents = workflow.agents;
+    plan.intent = workflow.id;
+  }
   ctx.streak_days = deps.streakDays ?? 0;
 
   const agentRegistry = createVoiceAgents(deps);
@@ -159,20 +228,18 @@ export async function handleOrchestratedTurn({
   outputs = outputs.map((row) => ({ ...row, text: row.text.replace(/\n\nSources:\n[\s\S]*$/i, "").trim() }));
 
   const { verified, metrics } = verifyAgentOutputs(outputs, plan);
-  const spoken = composeSpokenScript(verified, composerStyle(ctx));
-  if (plan.agents.includes("quiz") && verified[0]?.text) {
-    learning.active_quiz = { topic: ctx.quiz.topic || plan.topic || "general medicine", question: verified[0].text, asked_at: new Date().toISOString() };
-    if (typeof deps.saveAvaLearning === "function") await deps.saveAvaLearning(user.user_id, learning);
-    else deps.writeStore?.(store);
-  }
+  const validated = validateWorkflowReply(workflow.id || plan.intent, verified, citations);
+  const spoken = composeSpokenScript(validated, composerStyle(ctx));
 
   return {
     text: spoken,
     citations,
+    workflow: workflow.id !== "general" ? workflow.id : plan.intent,
+    quiz_session: publicQuizSession(learning.active_quiz),
     tools_used: [
       "orchestrator",
       "router",
-      ...verified.map((v) => v.agent),
+      ...validated.map((v) => v.agent),
       ...(mcpOutputs.length ? ["mcp"] : []),
       ...(mcpOutputs.some((row) => row.agent === "research") ? ["pubmed"] : []),
       ...(mcpOutputs.some((row) => row.agent === "drug") ? ["openfda", "rxnorm"] : []),
@@ -181,7 +248,15 @@ export async function handleOrchestratedTurn({
     ],
     plan,
     metrics,
-    agents: verified,
+    agents: validated,
     learning: { weak_topics: Object.entries(learning.topics).sort((a, b) => a[1].mastery - b[1].mastery).slice(0, 3).map(([topic]) => topic) },
   };
+}
+
+function planTopicFromUtterance(utterance) {
+  return String(utterance || "")
+    .replace(/\b(generate|create|quiz|mcq|test|based on|about|please)\b/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 80);
 }
