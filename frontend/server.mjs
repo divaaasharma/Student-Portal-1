@@ -179,7 +179,12 @@ app.post("/auth/login", express.json({ limit: "1mb" }), async (req, res) => {
   const password = String(req.body?.password || "");
   const local = authenticateStudent(email, password);
 
+  if (!local) {
+    console.info("[student-auth] local_miss using_upstream_bridge");
+  }
+
   if (local) {
+    console.info("[student-auth] local_hit");
     recordStudentLogin(local, req.body?.timezone_offset_minutes);
     const token = createSession(local.user_id);
     try {
@@ -200,6 +205,7 @@ app.post("/auth/login", express.json({ limit: "1mb" }), async (req, res) => {
   });
 
   if (bridged.kind === "success") {
+    recordStudentLogin(bridged.user, req.body?.timezone_offset_minutes);
     const token = createSession(bridged.user.user_id);
 
     try {
