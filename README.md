@@ -41,9 +41,9 @@ Student-portal/
 | Disk | `student-data` → `/var/data` | File fallback + `STUDENT_DATA_DIR` |
 | Upstream | `API_UPSTREAM=https://health.dkaitech.com` | Non-student `/auth` + `/api` only |
 
-**Primary URL:** https://dkai-student-portal.onrender.com  
+**Primary URL:** https://dkai-student-portal.onrender.com
 
-**Health (expect `ok: true`):**  
+**Health (expect `ok: true`):**
 https://dkai-student-portal.onrender.com/api/student-portal/health
 
 Example:
@@ -113,8 +113,8 @@ Standalone glue stays local: `App.tsx`, `Login.tsx`, `AuthContext`, `client.ts`,
 
 ### Blueprint (recommended)
 
-1. Push this repo: https://github.com/DKAI-Tech-Products/DKAI-Student-Portal  
-2. Render: **New → Blueprint** → select the repo → `render.yaml`  
+1. Push this repo: https://github.com/DKAI-Tech-Products/DKAI-Student-Portal
+2. Render: **New → Blueprint** → select the repo → `render.yaml`
 3. Service **dkai-student-portal** builds `frontend/`, serves the UI, and runs the local student backend (`server.mjs` + `studentApiRoutes.mjs`)
 
 Dashboard: https://dashboard.render.com/web/srv-dcgjadbncjis7391qts0
