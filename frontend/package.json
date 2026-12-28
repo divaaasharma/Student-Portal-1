@@ -44,6 +44,8 @@
     "test:workflow": "node voiceStack/workflow.test.mjs",
     "test:ava-memory": "node avaMemory.test.mjs",
     "test:ava-long-memory": "node avaLongTermMemory.test.mjs",
+    "test:memory-pipeline": "node memoryExtractionPipeline.test.mjs",
+    "test:e2e-memory": "node e2e-memory.mjs",
     "test:e2e": "node e2e-portal.mjs",
     "test:mcp": "node mcp/mcp.test.mjs",
     "test:ava-intent": "node ava/memory.test.mjs",
