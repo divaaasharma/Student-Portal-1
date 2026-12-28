@@ -513,7 +513,7 @@ const StudentSettings: React.FC = () => {
               {[
                 { key: "enabled" as const, label: "Use long-term memory", hint: "Recall explicit preferences, goals, and facts across chats." },
                 { key: "activity_enabled" as const, label: "Use study activity", hint: "Learn from quizzes, cases, research, documents, and anatomy activity." },
-                { key: "auto_extract" as const, label: "Automatic memory extraction", hint: avaMemory.extraction_ready ? "Save evaluated goals and preferences automatically." : "Unavailable until the extraction accuracy evaluation passes." },
+                { key: "auto_extract" as const, label: "LLM memory extraction (optional)", hint: avaMemory.extraction_ready ? "Also use the model to extract goals and preferences from chat." : "Pattern-based saving still works when long-term memory is on. LLM extraction needs AVA_AUTO_MEMORY_EXTRACTION on the server and a passing accuracy evaluation." },
               ].map((item) => {
                 const enabled = avaMemory[item.key];
                 const disabled = privacyBusy === `ava-${item.key}` || (item.key === "auto_extract" && !avaMemory.extraction_ready);

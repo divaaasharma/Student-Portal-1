@@ -1154,7 +1154,7 @@ async function avaMemoryCommand(user, message, sourceMessageId = null) {
 }
 
 async function backfillAvaMemoriesFromHistory(user) {
-  if (!automaticExtractionEnabled(user.ava_memory || {})) return;
+  if (user.ava_memory?.enabled === false) return;
   if ((await listAvaMemories(user.user_id)).length) return;
   const sessions = await listAvaSessions(user.user_id, 50);
   for (const session of sessions) {
@@ -1177,11 +1177,13 @@ async function enrichAvaContext(user, message, context) {
 }
 
 async function maybeExtractAvaMemory(user, message, activeFiles, sourceMessageId = null) {
-  if (!automaticExtractionEnabled(user.ava_memory || {})) return;
   if (user.ava_memory?.enabled === false || activeFiles?.length) return;
+  const llmExtract = automaticExtractionEnabled(user.ava_memory || {});
   // Not awaited: extraction must not add model latency to the student's reply.
   void (async () => {
-    const candidates = await extractMemories(message, { chatJson: openaiChatCompletion, fallback: (text) => extractAutomaticMemory(text) });
+    const candidates = llmExtract
+      ? await extractMemories(message, { chatJson: openaiChatCompletion, fallback: (text) => extractAutomaticMemory(text) })
+      : extractAutomaticMemory(message);
     for (const candidate of candidates) {
       await saveAvaMemory(user.user_id, { ...candidate, source_message_id: sourceMessageId }).catch(() => {});
     }
