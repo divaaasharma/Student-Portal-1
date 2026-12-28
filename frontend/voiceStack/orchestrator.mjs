@@ -109,6 +109,8 @@ export async function handleOrchestratedTurn({
     learning.active_quiz = null;
     if (typeof deps.saveAvaLearning === "function") await deps.saveAvaLearning(user.user_id, learning);
     else deps.writeStore?.(store);
+    // Same pipeline as deck quizzes, so voice answers open and close gaps too.
+    await deps.logQuizAnswer?.(active.topic, result.correct);
     return {
       text: `${result.correct ? "Correct." : "Not quite."} ${result.feedback} Say “quiz me” for the next question.`,
       citations: [],
@@ -159,7 +161,7 @@ export async function handleOrchestratedTurn({
   const { verified, metrics } = verifyAgentOutputs(outputs, plan);
   const spoken = composeSpokenScript(verified, composerStyle(ctx));
   if (plan.agents.includes("quiz") && verified[0]?.text) {
-    learning.active_quiz = { topic: plan.topic || ctx.weak_topics?.[0] || "general medicine", question: verified[0].text, asked_at: new Date().toISOString() };
+    learning.active_quiz = { topic: ctx.quiz.topic || plan.topic || "general medicine", question: verified[0].text, asked_at: new Date().toISOString() };
     if (typeof deps.saveAvaLearning === "function") await deps.saveAvaLearning(user.user_id, learning);
     else deps.writeStore?.(store);
   }

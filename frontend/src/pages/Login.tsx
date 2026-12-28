@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { Link, Navigate, useNavigate } from "react-router-dom";
 import AuthShell from "../components/AuthShell";
+import { isCaptchaRequired, LoginCaptcha } from "../components/LoginCaptcha";
 import PasswordField from "../components/PasswordField";
 import { useAuth } from "../contexts/AuthContext";
 
@@ -14,6 +15,8 @@ export default function LoginPage() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [captchaNeeded, setCaptchaNeeded] = useState(false);
+  const [captchaToken, setCaptchaToken] = useState("");
 
   if (!loading && isAuthenticated) {
     return <Navigate to="/student" replace />;
@@ -24,14 +27,32 @@ export default function LoginPage() {
     setError(null);
     setSubmitting(true);
     try {
-      await login({ email: email.trim(), password });
+      await login({
+        email: email.trim(),
+        password,
+        captcha_token: captchaToken || undefined,
+      });
       navigate("/student", { replace: true });
     } catch (err) {
+      if (isCaptchaRequired(err)) {
+        setCaptchaNeeded(true);
+        setCaptchaToken("");
+        setError("Complete the security check below, then sign in again.");
+        return;
+      }
       const detail =
         err && typeof err === "object" && "response" in err
           ? (err as { response?: { data?: { detail?: string } } }).response?.data?.detail
           : null;
-      setError(typeof detail === "string" ? detail : err instanceof Error ? err.message : "Login failed.");
+      const message =
+        detail === "captcha_required"
+          ? "Complete the security check below, then sign in again."
+          : typeof detail === "string"
+            ? detail
+            : err instanceof Error
+              ? err.message
+              : "Login failed.";
+      setError(message);
     } finally {
       setSubmitting(false);
     }
@@ -73,9 +94,11 @@ export default function LoginPage() {
           </p>
         )}
 
+        {captchaNeeded && <LoginCaptcha onToken={setCaptchaToken} />}
+
         <button
           type="submit"
-          disabled={submitting}
+          disabled={submitting || (captchaNeeded && !captchaToken)}
           className="w-full rounded-xl bg-[var(--sp-action)] px-4 py-2.5 text-sm font-semibold text-[var(--sp-action-ink)] transition hover:brightness-110 disabled:opacity-60"
         >
           {submitting ? "Signing in…" : "Sign in"}

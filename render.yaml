@@ -37,6 +37,16 @@ services:
       # Extraction remains opt-in per student and is guarded by the built-in safety evaluation.
       - key: AVA_AUTO_MEMORY_EXTRACTION
         value: "true"
+      # Optional memory accelerators; leave unset to run on Postgres/file storage only.
+      - key: REDIS_URL
+        sync: false
+      - key: MILVUS_ADDRESS
+        sync: false
+      - key: MILVUS_TOKEN
+        sync: false
+      # LLM extraction also needs automatic extraction and the student's opt-in.
+      - key: AVA_LLM_MEMORY_EXTRACTION
+        value: "false"
       - key: STUDENT_VOICE_ORCHESTRATOR
         value: "true"
       - key: STUDENT_MCP_TOOLS

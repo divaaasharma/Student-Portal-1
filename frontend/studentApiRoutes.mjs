@@ -94,6 +94,10 @@ import {
   saveAvaMemory,
   updateAvaMemory,
 } from "./avaLongTermMemory.mjs";
+import { buildRecommendations } from "./ava/adaptive.mjs";
+import { captureClinicalCase, captureResearch } from "./ava/capture.mjs";
+import { extractMemories } from "./ava/extractor.mjs";
+import { buildKnowledgeGraph } from "./ava/graph.mjs";
 import {
   OpenAlexError,
   appraiseFromAbstracts,
@@ -1109,6 +1113,11 @@ async function orchestratedVoiceTurn(utterance, user, language, activeFiles, sto
       streakDays,
       loadAvaLearning,
       saveAvaLearning,
+      logQuizAnswer: async (topic, correct) => {
+        if (user.ava_memory?.enabled === false || user.ava_memory?.activity_enabled === false) return;
+        await logStudentActivity(user.user_id, "voice_quiz", "quiz_answer", { topic_text: topic, outcome: correct ? "correct" : "incorrect", payload: { correct } })
+          .catch((err) => console.error("voice quiz sync failed", err.message));
+      },
     },
   });
 }
@@ -1133,7 +1142,8 @@ async function avaMemoryCommand(user, message, sourceMessageId = null) {
       : "I don’t have any long-term memories saved about you yet.";
     return avaReply(body, ["memory", "list"]);
   }
-  if (/\b(?:which|what) exam (?:am i|i am|i'm) (?:preparing|studying)(?: for)?\b|\bmy (?:target )?exam\b/i.test(text)) {
+  // "My target exam is X" is a statement to save, not a question to answer from memory.
+  if (/\b(?:which|what) exam (?:am i|i am|i'm) (?:preparing|studying)(?: for)?\b|\bmy (?:target )?exam\b(?!\s+is\b)|\bwhat(?:'s| is) my (?:target )?exam\b/i.test(text)) {
     const rows = await listAvaMemories(user.user_id);
     const exam = rows.find((row) => row.kind === "goal" && /exam/i.test(row.subject));
     const preference = rows.find((row) => row.kind === "preference" && /style|explanation|response/i.test(row.subject));
@@ -1162,13 +1172,25 @@ async function enrichAvaContext(user, message, context) {
   await backfillAvaMemoriesFromHistory(user);
   const memories = user.ava_memory?.enabled === false ? [] : await retrieveAvaMemories(user.user_id, message, 6);
   const activities = user.ava_memory?.activity_enabled === false ? [] : await retrieveStudentActivity(user.user_id, message, 6);
-  return { ...context, memories, activities };
+  const gaps = user.ava_memory?.enabled === false ? [] : (await listAvaMemories(user.user_id)).filter((row) => row.kind === "learning_gap" && row.feedback !== "incorrect");
+  return { ...context, memories, activities, gaps };
 }
 
 async function maybeExtractAvaMemory(user, message, activeFiles, sourceMessageId = null) {
   if (!automaticExtractionEnabled(user.ava_memory || {})) return;
-  const candidates = extractAutomaticMemory(message, { fromDocument: Boolean(activeFiles?.length) });
-  for (const candidate of candidates) await saveAvaMemory(user.user_id, { ...candidate, source_message_id: sourceMessageId });
+  if (user.ava_memory?.enabled === false || activeFiles?.length) return;
+  // Not awaited: extraction must not add model latency to the student's reply.
+  void (async () => {
+    const candidates = await extractMemories(message, { chatJson: openaiChatCompletion, fallback: (text) => extractAutomaticMemory(text) });
+    for (const candidate of candidates) {
+      await saveAvaMemory(user.user_id, { ...candidate, source_message_id: sourceMessageId }).catch(() => {});
+    }
+  })().catch((err) => console.error("ava extraction failed", err.message));
+}
+
+function captureMemory(user, task) {
+  if (user.ava_memory?.enabled === false || user.ava_memory?.activity_enabled === false) return;
+  void task().catch((err) => console.error("ava capture failed", err.message));
 }
 
 function recordActivity(user, source, eventType, detail = {}) {
@@ -2410,6 +2432,7 @@ export function mountStudentApiRoutes(app) {
     try {
       const payload = await runMedicalSearch(req.body?.query);
       recordActivity(user, "medical_research", "search", { topic_text: String(req.body?.query || "").slice(0, 200) });
+      if (payload.accepted) captureMemory(user, () => captureResearch(user.user_id, { query: payload.query, sources: (payload.answers || []).map((row) => row.source).filter(Boolean) }));
       return res.json(payload);
     } catch (err) {
       console.error("medical search failed", err.message);
@@ -2544,6 +2567,7 @@ export function mountStudentApiRoutes(app) {
     item.updated_at = new Date().toISOString();
     writeStore(store);
     recordActivity(user, "clinical_cases", "case_completed", { topic_text: item.specialty, entity_ref: item.id, outcome: item.submission.primary_diagnosis || "submitted" });
+    captureMemory(user, () => captureClinicalCase(user.user_id, item));
     return res.json(item);
   });
 
@@ -2580,6 +2604,7 @@ export function mountStudentApiRoutes(app) {
       store.research_briefs[brief.id] = brief;
       writeStore(store);
       recordActivity(user, "medical_research", "paper_saved", { topic_text: brief.query, entity_ref: brief.id, payload: { title: brief.title } });
+      captureMemory(user, () => captureResearch(user.user_id, brief));
       return res.json({
         accepted: true,
         notice: built.notice,
@@ -3306,6 +3331,21 @@ export function mountStudentApiRoutes(app) {
     const user = requireLocalStudent(req, res);
     if (!user) return;
     return res.json(automaticExtractionEvaluation());
+  });
+
+  app.get("/api/student/assistant/recommendations", async (req, res) => {
+    const user = requireLocalStudent(req, res);
+    if (!user) return;
+    if (user.ava_memory?.enabled === false) return res.json({ recommendations: [] });
+    const [memories, learning] = await Promise.all([listAvaMemories(user.user_id, { limit: 1000 }), loadAvaLearning(user.user_id)]);
+    return res.json({ recommendations: buildRecommendations({ memories, learning, store: readStore(), studentId: user.user_id }) });
+  });
+
+  app.get("/api/student/assistant/memory-graph", async (req, res) => {
+    const user = requireLocalStudent(req, res);
+    if (!user) return;
+    const [memories, learning] = await Promise.all([listAvaMemories(user.user_id, { limit: 1000 }), loadAvaLearning(user.user_id)]);
+    return res.json(buildKnowledgeGraph({ studentId: user.user_id, memories, learning }));
   });
 
   app.get("/api/student/assistant/sessions", async (req, res) => {

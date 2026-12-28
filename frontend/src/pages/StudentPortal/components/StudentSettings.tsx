@@ -8,12 +8,13 @@ import {
   fetchStudentAvatarBlob,
   fetchStudentSettings,
   fetchStudentAvaMemoryProfile,
+  fetchStudentAvaRecommendations,
   unblockStudentUser,
   updateStudentSettings,
   updateStudentAvaMemory,
   uploadStudentAvatar,
 } from "../../../api/student";
-import type { StudentAvaMemoryProfile } from "../../../api/student";
+import type { StudentAvaMemoryProfile, StudentAvaRecommendation } from "../../../api/student";
 import { useStudentSession } from "../session";
 import type { StudentAvaMemorySettings, StudentBlockedUser, StudentPrivacySettings, StudentSettingsData } from "../types";
 import { initials } from "../ui/format";
@@ -110,7 +111,11 @@ const StudentSettings: React.FC = () => {
 
   const profileId = profile?.id ?? null;
 
-  const refreshMemoryProfile = () => fetchStudentAvaMemoryProfile().then(setMemoryProfile).catch(() => setMemoryProfile(null));
+  const [recommendations, setRecommendations] = useState<StudentAvaRecommendation[]>([]);
+  const refreshMemoryProfile = () => {
+    void fetchStudentAvaRecommendations().then(setRecommendations).catch(() => setRecommendations([]));
+    return fetchStudentAvaMemoryProfile().then(setMemoryProfile).catch(() => setMemoryProfile(null));
+  };
 
   useEffect(() => {
     if (!profileId) return;
@@ -565,6 +570,18 @@ const StudentSettings: React.FC = () => {
                       {memoryProfile.weaknesses.length > 0 && <p className="mt-1"><span className="font-semibold text-amber-700">Needs revision:</span> {memoryProfile.weaknesses.map((item) => item.topic).join(", ")}</p>}
                     </div>
                   )}
+                  {recommendations.length > 0 && (
+                    <div className="mt-3 rounded-xl border border-[var(--sp-line)] p-3 text-xs">
+                      <p className="font-semibold text-[var(--sp-ink)]">Recommended next</p>
+                      {recommendations.map((item) => (
+                        <div key={item.topic} className="mt-2">
+                          <p className="text-[var(--sp-ink)]">{item.topic}: {item.reason}</p>
+                          <p className="text-[var(--sp-ink-soft)]">Ask AVA “{item.revision_prompt}”{item.materials.length > 0 && ` · Review: ${item.materials.map((m) => m.title).join(", ")}`}</p>
+                          {item.references.map((ref) => ref.url && <a key={ref.url} href={ref.url} target="_blank" rel="noreferrer" className="block text-[var(--sp-action)]">{ref.title}</a>)}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   <div className="mt-3 max-h-96 space-y-2 overflow-y-auto">
                     {memoryProfile.memories.map((memory) => (
                       <div key={memory.id} className="rounded-xl border border-[var(--sp-line)] bg-[var(--sp-bg)] p-3">
@@ -581,6 +598,7 @@ const StudentSettings: React.FC = () => {
                               if (value?.trim() && value.trim() !== memory.content.value) void updateStudentAvaMemory(memory.id, { value: value.trim() }).then(() => refreshMemoryProfile());
                             }} className="rounded-lg p-1.5 text-[var(--sp-ink-soft)] hover:bg-[var(--sp-surface)]"><Pencil size={14} /></button>
                             <button type="button" title="Mark useful" onClick={() => void updateStudentAvaMemory(memory.id, { feedback: "useful" }).then(() => refreshMemoryProfile())} className={`rounded-lg p-1.5 hover:bg-[var(--sp-surface)] ${memory.feedback === "useful" ? "text-emerald-600" : "text-[var(--sp-ink-soft)]"}`}><Check size={14} /></button>
+                            <button type="button" title="Mark incorrect (AVA stops using it)" onClick={() => void updateStudentAvaMemory(memory.id, { feedback: "incorrect" }).then(() => refreshMemoryProfile())} className={`rounded-lg p-1.5 hover:bg-[var(--sp-surface)] ${memory.feedback === "incorrect" ? "text-red-600" : "text-[var(--sp-ink-soft)]"}`}><X size={14} /></button>
                             <button type="button" title="Delete memory" onClick={() => void deleteStudentAvaMemory(memory.id).then(() => refreshMemoryProfile())} className="rounded-lg p-1.5 text-red-600 hover:bg-red-50"><Trash2 size={14} /></button>
                           </div>
                         </div>

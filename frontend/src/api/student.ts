@@ -911,6 +911,17 @@ export async function fetchStudentAvaMemoryProfile(): Promise<StudentAvaMemoryPr
   return response.data;
 }
 
+export type StudentAvaRecommendation = {
+  topic: string; reason: string; revision_prompt: string;
+  materials: Array<{ type: string; id: string; title: string }>;
+  references: Array<{ title: string; url: string | null }>;
+};
+
+export async function fetchStudentAvaRecommendations(): Promise<StudentAvaRecommendation[]> {
+  const response = await apiClient.get<{ recommendations: StudentAvaRecommendation[] }>("/api/student/assistant/recommendations");
+  return response.data.recommendations;
+}
+
 export async function updateStudentAvaMemory(memoryId: string, payload: Partial<{ value: string; subject: string; importance: StudentAvaMemory["importance"]; feedback: "useful" | "incorrect" }>): Promise<StudentAvaMemory> {
   const response = await apiClient.patch<{ memory: StudentAvaMemory }>(`/api/student/assistant/memories/${encodeURIComponent(memoryId)}`, payload);
   return response.data.memory;
