@@ -42,6 +42,8 @@ export function buildVoiceContext(store, user, utterance, { language = "en", act
     recent_turns: conversationContext?.recentTurns || [],
     memories: conversationContext?.memories || [],
     activities: conversationContext?.activities || [],
+    studyMaterial: conversationContext?.studyMaterial || null,
+    activeStudyRefs: conversationContext?.activeStudyRefs || [],
   };
 }
 

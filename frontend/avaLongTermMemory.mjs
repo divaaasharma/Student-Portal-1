@@ -364,7 +364,8 @@ export function extractAutomaticMemory(text, { fromDocument = false } = {}) {
   const input = String(text || "").trim();
   if (!input || fromDocument || SENSITIVE.test(input)) return [];
   const candidates = [];
-  let match = input.match(/\bmy (?:target )?exam is ([^.!?]{2,80})/i);
+  let match = input.match(/\bmy (?:target )?exams? (?:is|are)\s+([^.!?]{2,80})/i);
+  if (!match) match = input.match(/\b(?:i am|i'm) preparing for ([^.!?]{2,80})/i);
   if (match) candidates.push({ kind: "goal", subject: "exam", value: match[1].trim(), confidence: 0.95 });
   match = input.match(/\bi prefer ([^.!?]{2,120})/i);
   if (match) candidates.push({ kind: "preference", subject: "response style", value: match[1].trim(), confidence: 0.9 });

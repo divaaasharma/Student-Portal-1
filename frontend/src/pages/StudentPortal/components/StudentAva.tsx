@@ -389,7 +389,7 @@ const StudentAva: React.FC = () => {
         setUploading(true);
         push("user", text ? `${text}\n(Uploaded ${file.name})` : `Uploaded ${file.name}`);
         const note = await uploadLectureNotes(file);
-        uploadedNames.current = [...uploadedNames.current, note.filename || file.name].slice(-8);
+        uploadedNames.current = [...uploadedNames.current, `note:${note.id}`, note.filename || file.name].slice(-8);
         const sheet = note.assistant_text?.trim() || lectureSheet(note);
         if (text) {
           const reply = await sendStudentAva(text, undefined, uploadedNames.current, language, activeId);
@@ -429,7 +429,7 @@ const StudentAva: React.FC = () => {
       if (file) {
         setUploading(true);
         const note = await uploadLectureNotes(file);
-        uploadedNames.current = [...uploadedNames.current, note.filename || file.name].slice(-8);
+        uploadedNames.current = [...uploadedNames.current, `note:${note.id}`, note.filename || file.name].slice(-8);
         sheet = note.assistant_text?.trim() || lectureSheet(note);
       }
       const reply = await sendStudentAvaVoice(audio, language, uploadedNames.current, activeId);

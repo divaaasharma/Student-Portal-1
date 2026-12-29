@@ -55,6 +55,7 @@ import {
   notifyRoomChanged,
 } from "./studentRealtime.mjs";
 import { buildResearchBrief, runMedicalSearch } from "./medicalSearch.mjs";
+import { activeStudyRefsFromTurns, resolveStudyMaterial } from "./studyMaterial.mjs";
 import {
   deleteAnalyserStored,
   excerptFromUpload,
@@ -488,6 +489,19 @@ async function openaiChatCompletion({ system, userContent, temperature = 0.35 })
   return data?.choices?.[0]?.message?.content?.trim() || null;
 }
 
+function avaTurnMetadata(channel, activeFiles = [], extra = {}) {
+  const files = parseActiveFiles(activeFiles);
+  const noteId = files.find((item) => /^note:/i.test(item))?.replace(/^note:/i, "");
+  const docId = files.find((item) => /^doc:/i.test(item))?.replace(/^doc:/i, "");
+  return {
+    channel,
+    active_files: files,
+    ...(noteId ? { active_note_id: noteId } : {}),
+    ...(docId ? { active_document_id: docId } : {}),
+    ...extra,
+  };
+}
+
 function parseActiveFiles(raw) {
   if (Array.isArray(raw)) return raw.map((item) => String(item || "").trim()).filter(Boolean);
   if (typeof raw === "string" && raw.trim()) {
@@ -501,22 +515,16 @@ function parseActiveFiles(raw) {
   return [];
 }
 
-function lectureContextFor(user, activeFiles = []) {
-  const names = new Set(parseActiveFiles(activeFiles).map((name) => name.toLowerCase()));
-  if (!names.size) return "";
+function lectureContextFor(user, activeFiles = [], studyMaterial = null) {
   const store = ensurePlatformChannels(readStore());
-  const notes = Object.values(store.lecture_notes || {}).filter((note) => note.user_id === user.user_id);
-  const matched = notes.filter((note) => names.has(String(note.filename || "").toLowerCase()));
-  const selected = (matched.length ? matched : notes.slice(-3)).slice(-5);
-  const blocks = selected
-    .map((note) => {
-      const excerpt = String(note.excerpt || note.assistant_text || "").trim().slice(0, 6000);
-      if (!excerpt) return null;
-      return `File: ${note.filename}\n${excerpt}`;
-    })
-    .filter(Boolean);
-  if (!blocks.length) return "";
-  return `The student attached lecture material. Answer from these notes when relevant. If the answer is not in the notes, say so briefly and give general study guidance.\n\n${blocks.join("\n\n---\n\n")}`;
+  const material = studyMaterial || resolveStudyMaterial(store, user.user_id, parseActiveFiles(activeFiles));
+  if (!material?.extractedText) return "";
+  const excerpt = String(material.extractedText).trim().slice(0, 6000);
+  return (
+    `The student attached lecture material (${material.title}, ~${material.chunkCount || "?"} chunks). ` +
+    `Answer from this text when relevant. If the answer is not in the file, say so briefly.\n\n` +
+    `File: ${material.title}\n${excerpt}`
+  );
 }
 
 async function llmReply(message, user, language = "en", activeFiles = [], conversationContext = null) {
@@ -535,7 +543,7 @@ async function llmReply(message, user, language = "en", activeFiles = [], conver
           : lang === "auto"
             ? "Detect the student's language and reply in that same language, matching their vocabulary naturally while keeping medical terminology accurate."
         : "Reply in clear English.";
-  const docContext = lectureContextFor(user, activeFiles);
+  const docContext = lectureContextFor(user, activeFiles, conversationContext?.studyMaterial);
   const system = docContext
     ? `${avaSystemPrompt(user)}\n\n${languageLine}\n\n${docContext}`
     : `${avaSystemPrompt(user)}\n\n${languageLine}`;
@@ -1095,15 +1103,22 @@ async function applyStudyNotePin(req, res, pinned) {
 async function orchestratedVoiceTurn(utterance, user, language, activeFiles, store, conversationContext = null) {
   const activityKeys = workspaceActivityDayKeys(store, user.user_id);
   const streakDays = streakFromDayKeys(activityKeys);
+  const mergedActiveFiles = [
+    ...new Set([...parseActiveFiles(activeFiles), ...(conversationContext?.activeStudyRefs || [])]),
+  ];
   return voiceGatewayTextTurn({
     utterance,
     user,
     store,
     language,
-    activeFiles,
+    activeFiles: mergedActiveFiles,
     conversationContext,
     chatJson: openaiChatCompletion,
     deps: {
+      saveExamGoal: async (value) => {
+        if (user.ava_memory?.enabled === false) return null;
+        return saveAvaMemory(user.user_id, { kind: "goal", subject: "exam", value: String(value).trim(), confidence: 0.95 });
+      },
       llmReply,
       buildResearchBrief,
       groundedAnswer,
@@ -1122,6 +1137,18 @@ async function orchestratedVoiceTurn(utterance, user, language, activeFiles, sto
   });
 }
 
+function isMemoryListQuestion(text) {
+  const normalized = String(text || "")
+    .trim()
+  // chatty openers before the actual question
+    .replace(/^(?:so|ok(?:ay)?|hey|hi|hello|well|um+|uh+)\s*,?\s*/i, "")
+    .replace(/\b(?:u|ur)\b/gi, "you")
+    .replace(/\brember\b/gi, "remember")
+    .replace(/\s+/g, " ");
+  if (/^(?:what do you remember about me|show (?:me )?my memories|my memories)\??$/i.test(normalized)) return true;
+  return /\bwhat\s+(?:do\s+)?you\s+remember\b/i.test(normalized) && /\b(?:about\s+me|my\s+memories?)\b/i.test(normalized);
+}
+
 async function avaMemoryCommand(user, message, sourceMessageId = null) {
   const text = String(message || "").trim();
   const remember = text.match(/^remember(?: that)?\s+(.+)$/i);
@@ -1135,15 +1162,34 @@ async function avaMemoryCommand(user, message, sourceMessageId = null) {
     const count = await forgetAvaMemory(user.user_id, forget[1]);
     return avaReply(count ? `Forgot ${count} matching memor${count === 1 ? "y" : "ies"}.` : "I couldn’t find a matching memory.", ["memory", "forget"]);
   }
-  if (/^(?:what do you remember about me|show (?:me )?my memories|my memories)\??$/i.test(text)) {
+  if (isMemoryListQuestion(text)) {
     const rows = await listAvaMemories(user.user_id);
     const body = rows.length
       ? `Here’s what I remember:\n${rows.slice(0, 20).map((row) => `- ${row.subject}: ${row.content.value}`).join("\n")}`
-      : "I don’t have any long-term memories saved about you yet.";
+      : "I don’t have any long-term memories saved about you yet. Tell me something like “My target exam is NEET-PG” or “Remember that I prefer concise explanations,” and turn on long-term memory in Settings.";
     return avaReply(body, ["memory", "list"]);
   }
-  // "My target exam is X" is a statement to save, not a question to answer from memory.
-  if (/\b(?:which|what) exam (?:am i|i am|i'm) (?:preparing|studying)(?: for)?\b|\bmy (?:target )?exam\b(?!\s+is\b)|\bwhat(?:'s| is) my (?:target )?exam\b/i.test(text)) {
+  const studentExam = text.match(/\bi(?:'m| am)\s+(?:a\s+)?(.+?)\s+student\b/i);
+  if (studentExam) {
+    if (user.ava_memory?.enabled === false) return avaReply("Long-term memory is off. Turn it on in Student Settings first.", ["memory"]);
+    let value = studentExam[1].trim();
+    if (/\bneet\b/i.test(value)) value = "NEET-PG";
+    const row = await saveAvaMemory(user.user_id, { kind: "goal", subject: "exam", value, confidence: 0.95, source_message_id: sourceMessageId });
+    return avaReply(
+      `Got it — you’re a ${row.content.value} student. I’ve saved that to your profile. Want a prep roadmap, or say “quiz me on …”?`,
+      ["memory", "remember"],
+    );
+  }
+  const examGoal = text.match(/\bmy (?:target )?exams? (?:is|are)\s+([^.!?]{2,80})/i)
+    || text.match(/\b(?:i am|i'm) preparing for (?:the\s+)?([^.!?]{2,80})/i);
+  if (examGoal) {
+    if (user.ava_memory?.enabled === false) return avaReply("Long-term memory is off. Turn it on in Student Settings first.", ["memory"]);
+    const value = examGoal[1].trim();
+    const row = await saveAvaMemory(user.user_id, { kind: "goal", subject: "exam", value, confidence: 0.95, source_message_id: sourceMessageId });
+    return avaReply(`Got it — I’ll remember you’re preparing for ${row.content.value}. Ask anytime “what exam am I preparing for?”`, ["memory", "remember"]);
+  }
+  // Exam recall questions — not “my target exam is …” statements (handled above).
+  if (/\b(?:which|what) exam\b.*\b(?:prepar|studying|study)\w*/i.test(text) || /\bwhat(?:'s| is) my (?:target )?exam\b/i.test(text)) {
     const rows = await listAvaMemories(user.user_id);
     const exam = rows.find((row) => row.kind === "goal" && /exam/i.test(row.subject));
     const preference = rows.find((row) => row.kind === "preference" && /style|explanation|response/i.test(row.subject));
@@ -1168,12 +1214,15 @@ async function backfillAvaMemoriesFromHistory(user) {
   }
 }
 
-async function enrichAvaContext(user, message, context) {
+async function enrichAvaContext(user, message, context, activeFiles = []) {
   await backfillAvaMemoriesFromHistory(user);
   const memories = user.ava_memory?.enabled === false ? [] : await retrieveAvaMemories(user.user_id, message, 6);
   const activities = user.ava_memory?.activity_enabled === false ? [] : await retrieveStudentActivity(user.user_id, message, 6);
   const gaps = user.ava_memory?.enabled === false ? [] : (await listAvaMemories(user.user_id)).filter((row) => row.kind === "learning_gap" && row.feedback !== "incorrect");
-  return { ...context, memories, activities, gaps };
+  const store = ensurePlatformChannels(readStore());
+  const activeStudyRefs = activeStudyRefsFromTurns(context?.recentTurns, parseActiveFiles(activeFiles));
+  const studyMaterial = resolveStudyMaterial(store, user.user_id, activeStudyRefs);
+  return { ...context, memories, activities, gaps, activeStudyRefs, studyMaterial };
 }
 
 async function maybeExtractAvaMemory(user, message, activeFiles, sourceMessageId = null) {
@@ -1211,7 +1260,7 @@ export function attachVoiceOrchestratorWs(httpServer) {
       const store = await storeForRequest();
       const sid = normalizeAvaSessionId(sessionId);
       const userTurn = await appendAvaMessage(user.user_id, sid, "user", text, { channel: "websocket" });
-      const context = await enrichAvaContext(user, text, await buildAvaContext(user.user_id, sid, { preserveMemory }));
+      const context = await enrichAvaContext(user, text, await buildAvaContext(user.user_id, sid, { preserveMemory }), activeFiles);
       const result = await avaMemoryCommand(user, text, userTurn?.id)
         || await orchestratedVoiceTurn(text, user, language, activeFiles, store, context);
       if (!result?.text) throw new Error("Orchestrator returned no text");
@@ -3384,8 +3433,8 @@ export function mountStudentApiRoutes(app) {
       return res.status(400).json({ detail: "Enter a message of up to 1000 characters." });
     }
     try {
-      const userTurn = await appendAvaMessage(user.user_id, sessionId, "user", message, { channel: "chat", active_files: activeFiles });
-      const conversationContext = await enrichAvaContext(user, message, await buildAvaContext(user.user_id, sessionId, { preserveMemory }));
+      const userTurn = await appendAvaMessage(user.user_id, sessionId, "user", message, avaTurnMetadata("chat", activeFiles));
+      const conversationContext = await enrichAvaContext(user, message, await buildAvaContext(user.user_id, sessionId, { preserveMemory }), activeFiles);
       const memoryReply = await avaMemoryCommand(user, message, userTurn?.id);
       if (memoryReply) {
         memoryReply.session_id = sessionId;
@@ -3454,7 +3503,7 @@ export function mountStudentApiRoutes(app) {
       let userTurn = null;
       try {
         userTurn = await appendAvaMessage(user.user_id, sessionId, "user", transcript, { channel: "voice", active_files: activeFiles });
-        const conversationContext = await enrichAvaContext(user, transcript, await buildAvaContext(user.user_id, sessionId, { preserveMemory }));
+        const conversationContext = await enrichAvaContext(user, transcript, await buildAvaContext(user.user_id, sessionId, { preserveMemory }), activeFiles);
         const memoryReply = await avaMemoryCommand(user, transcript, userTurn?.id);
         if (memoryReply) {
           reply = memoryReply;
