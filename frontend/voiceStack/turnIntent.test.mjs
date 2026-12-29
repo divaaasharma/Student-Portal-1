@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
-import { isTeachOrExplainRequest, ruleClassifyTurnIntent, profileExamFromUtterance } from "./turnIntent.mjs";
+import {
+  isStraightforwardStudyQuestion,
+  isTeachOrExplainRequest,
+  ruleClassifyTurnIntent,
+  profileExamFromUtterance,
+} from "./turnIntent.mjs";
 
 const ctx = {
   activities: [{ source: "medical_research", topic_text: "hypertension in pregnancy" }],
@@ -29,5 +34,9 @@ assert.ok(isTeachOrExplainRequest("if I don't know any research previously can y
 
 const notRecall = ruleClassifyTurnIntent("if I don't know any research previously give me answer on cardiology", ctx);
 assert.notEqual(notRecall.intent, "research");
+
+assert.ok(isStraightforwardStudyQuestion("What causes hyperkalemia in renal failure?"));
+assert.ok(isStraightforwardStudyQuestion("yes mechanism"));
+assert.ok(!isStraightforwardStudyQuestion("quiz me on cardiology"));
 
 console.log("turn intent tests passed");

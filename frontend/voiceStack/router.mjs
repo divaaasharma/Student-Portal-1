@@ -13,7 +13,8 @@ Rules:
 - Due cards / spaced repetition / review weak topics -> revision
 - Clinical case -> case
 - Plan / schedule / streak / calendar -> planner
-- Resolve "that", "my notes", "continue" using brief; never invent history
+- Resolve "that", "my notes", "continue", and short follow-ups ("yes mechanism", "tell me more") using brief + recent context; never invent history
+- Never route to clarifying questions — pick tutor and answer; ambiguous medical questions -> tutor
 - High-risk clinical decisions: risk=high, prefer research+tutor, short answer
 Return only JSON.`;
 

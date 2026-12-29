@@ -20,7 +20,23 @@ function openaiConfigured() {
   return Boolean((process.env.OPENAI_API_KEY || process.env.LLM_API_KEY || "").trim());
 }
 
-function suffixOf(filename, contentType) {
+function sniffAudioContainer(data) {
+  if (!data?.length || data.length < 12) return null;
+  if (data[0] === 0x1a && data[1] === 0x45 && data[2] === 0xdf && data[3] === 0xa3) {
+    return { ext: ".webm", mime: "audio/webm" };
+  }
+  if (data.toString("ascii", 0, 4) === "RIFF" && data.toString("ascii", 8, 12) === "WAVE") {
+    return { ext: ".wav", mime: "audio/wav" };
+  }
+  if (data.toString("ascii", 0, 4) === "OggS") return { ext: ".ogg", mime: "audio/ogg" };
+  if (data.toString("ascii", 4, 8) === "ftyp") return { ext: ".m4a", mime: "audio/mp4" };
+  if (data[0] === 0xff && (data[1] & 0xe0) === 0xe0) return { ext: ".mp3", mime: "audio/mpeg" };
+  return null;
+}
+
+function suffixOf(filename, contentType, data) {
+  const sniffed = sniffAudioContainer(data);
+  if (sniffed) return sniffed.ext;
   const fromName = String(filename || "").toLowerCase().match(/\.[a-z0-9]+$/)?.[0];
   if (fromName && ALLOWED.has(fromName)) return fromName;
   const type = String(contentType || "").toLowerCase();
@@ -32,6 +48,20 @@ function suffixOf(filename, contentType) {
   return ".webm";
 }
 
+function whisperErrorMessage(detail, status) {
+  const raw = String(detail || "").trim();
+  try {
+    const parsed = JSON.parse(raw);
+    const msg = String(parsed?.error?.message || "");
+    if (/invalid file format/i.test(msg)) {
+      return "That recording could not be read. Speak for at least 2–3 seconds, then tap stop. If it keeps failing, try Chrome or Safari and allow microphone access.";
+    }
+    if (msg) return msg.slice(0, 280);
+  } catch {
+  }
+  return raw.slice(0, 280) || `Voice transcription failed (HTTP ${status})`;
+}
+
 /**
  * Transcribe a short audio clip. Returns plain text.
  * @param {Buffer} data
@@ -40,6 +70,11 @@ function suffixOf(filename, contentType) {
 export async function transcribeClip(data, opts = {}) {
   if (!data?.length || data.length > MAX_BYTES) {
     const err = new Error("Record a short clip under 8 MB.");
+    err.statusCode = 400;
+    throw err;
+  }
+  if (data.length < 512) {
+    const err = new Error("No clear audio was captured. Hold the microphone, speak for a few seconds, then stop.");
     err.statusCode = 400;
     throw err;
   }
@@ -57,11 +92,13 @@ export async function transcribeClip(data, opts = {}) {
   const model = (process.env.WHISPER_MODEL || process.env.COMMUNITY_MODERATION_AI_TRANSCRIBE_MODEL || "whisper-1").trim();
   const requested = String(opts.language || "en").toLowerCase();
   const language = requested === "hi" || requested === "hinglish" ? "hi" : requested === "el" ? "el" : requested === "es" ? "es" : "en";
-  const ext = suffixOf(opts.filename, opts.contentType);
+  const sniffed = sniffAudioContainer(data);
+  const ext = suffixOf(opts.filename, opts.contentType, data);
   const filename = `clip${ext}`;
   const mime =
-    opts.contentType ||
-    (ext === ".webm"
+    sniffed?.mime
+    || opts.contentType
+    || (ext === ".webm"
       ? "audio/webm"
       : ext === ".ogg"
         ? "audio/ogg"
@@ -102,7 +139,7 @@ export async function transcribeClip(data, opts = {}) {
   });
   if (!response.ok) {
     const detail = await response.text();
-    const err = new Error(detail.slice(0, 300) || `Whisper HTTP ${response.status}`);
+    const err = new Error(whisperErrorMessage(detail, response.status));
     err.statusCode = response.status >= 500 ? 502 : 400;
     throw err;
   }
