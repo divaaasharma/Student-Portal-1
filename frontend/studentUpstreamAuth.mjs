@@ -19,6 +19,20 @@ export function cookieHeaderFromSetCookies(setCookies) {
   return pairs.join("; ");
 }
 
+/** Drop bootstrap / anonymous cookies that break upstream /auth/me. */
+export function filterUpstreamMeCookies(setCookies) {
+  const input = setCookies || [];
+  if (!input.length) return input;
+  const kept = [];
+  for (const line of input) {
+    const name = String(line).split(";")[0].split("=")[0].trim().toLowerCase();
+    if (name === "dkai_boot") continue;
+    if (name === "dkai_session_id") continue;
+    kept.push(line);
+  }
+  return kept.length ? kept : input;
+}
+
 export function rewriteUpstreamSetCookies(setCookies) {
   const rewritten = [];
   for (const cookie of setCookies || []) {
@@ -51,6 +65,10 @@ export function flattenUpstreamIdentityBody(body) {
   const nested =
     body.user && typeof body.user === "object"
       ? body.user
+      : body.profile && typeof body.profile === "object" && !body.user_id
+        ? body.profile
+      : body.account && typeof body.account === "object" && !body.user_id
+        ? body.account
       : body.data && typeof body.data === "object" && !body.user_id
         ? body.data
         : null;
@@ -107,6 +125,10 @@ export function buildUpstreamLoginBody(req) {
 function isCaptchaChallengePayload(loginJson, loginText) {
   const detail = String(loginJson?.detail || loginJson?.message || "").toLowerCase();
   if (detail.includes("captcha")) return true;
+  if (detail.includes("turnstile")) return true;
+  if (detail.includes("security check")) return true;
+  const code = String(loginJson?.code || loginJson?.error || "").toLowerCase();
+  if (code.includes("captcha")) return true;
   return String(loginText || "").toLowerCase().includes("captcha");
 }
 
@@ -325,10 +347,11 @@ export async function bridgeUpstreamStudentLogin(req, { upstream, upstreamHost }
     });
   }
 
-  const cookieHeader = cookieHeaderFromSetCookies(setCookies);
+  const meCookies = filterUpstreamMeCookies(setCookies);
+  const cookieHeader = cookieHeaderFromSetCookies(meCookies);
 
   logBridgeStage("upstream_me_start", {
-    cookieCount: setCookies.length,
+    cookieCount: meCookies.length,
     authMode: cookieHeader ? "cookie" : "none",
   });
 
@@ -365,6 +388,14 @@ export async function bridgeUpstreamStudentLogin(req, { upstream, upstreamHost }
     logBridgeStage("upstream_me_denied", {
       status: meResponse?.status || 0,
       responseKind: responseKind(meContentType, meText),
+    });
+  }
+
+  const loginIdentityHint = parseUpstreamStudentIdentity(loginJson);
+  if (loginResponse.ok && loginIdentityHint && identityMatchesLoginEmail(loginIdentityHint, email)) {
+    logBridgeStage("upstream_login_identity", {
+      identitySource: "login_body",
+      hasUserType: Boolean(loginIdentityHint.user_type),
     });
   }
 

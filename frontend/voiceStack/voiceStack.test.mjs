@@ -6,6 +6,20 @@ import { createVoiceAgents } from "./agents.mjs";
 import { normalizeResearchQuery } from "../medicalSearch.mjs";
 import { handleOrchestratedTurn } from "./orchestrator.mjs";
 
+function orchestratorDeps(learning, extras = {}) {
+  return {
+    loadAvaLearning: async () => learning,
+    saveAvaLearning: async () => {},
+    llmReply: async (prompt) => String(prompt),
+    buildResearchBrief: async () => ({ accepted: false }),
+    readStore: () => ({}),
+    ensurePlatformChannels: (store) => store,
+    writeStore: () => {},
+    streakDays: 0,
+    ...extras,
+  };
+}
+
 const plan = await routeVoiceTurn("quiz me on heart failure", { weak_topics: ["cardiology"] }, null);
 assert.ok(plan.agents.includes("quiz"));
 
@@ -118,6 +132,12 @@ const withDoc = attachDocumentAgent(
 );
 assert.ok(withDoc.agents.includes("document"));
 
+const generalWithUpload = attachDocumentAgent(
+  { agents: ["tutor"], resolved_utterance: "What is Cardiology?", token_budget: 600, risk: "low", intent: "answer" },
+  { utterance: "What is Cardiology?", active_files: ["sterling.pdf"] },
+);
+assert.deepEqual(generalWithUpload.agents, ["tutor"], "general study questions must stay on tutor when files are merely attached");
+
 const withoutDoc = attachDocumentAgent(
   { agents: ["document"], resolved_utterance: "what are my interests", token_budget: 600, risk: "low", intent: "answer" },
   { utterance: "what are my interests", documents: [{ id: "1", title: "cardio.pdf" }] },
@@ -136,6 +156,45 @@ const profileAnswer = await handleOrchestratedTurn({
 });
 assert.equal(profileAnswer.text, "Your saved academic interests are: Gynecology, Cardiology.");
 assert.deepEqual(profileAnswer.tools_used, ["orchestrator", "student-profile"]);
+
+const pathologyText =
+  "Patient: Sample. Haemoglobin 12.5 g/dL. WBC 7200. Platelets 250000. Liver function AST 22 ALT 19. Renal creatinine 0.9 mg/dL.";
+const docFollowUp = await handleOrchestratedTurn({
+  utterance: "What does this report tell us about?",
+  user: { user_id: "student-1", full_name: "Test", interests: [] },
+  store: {
+    lecture_notes: {
+      n1: {
+        user_id: "student-1",
+        filename: "sterling.pdf",
+        excerpt: pathologyText,
+        created_at: "2026-01-01",
+      },
+    },
+  },
+  language: "en",
+  activeFiles: ["sterling.pdf"],
+  conversationContext: {
+    recentTurns: [
+      { role: "user", content: "Uploaded sterling.pdf", metadata: { active_files: ["sterling.pdf"] } },
+      { role: "assistant", content: "Questions 18-24 on congenital heart disease segmental approach." },
+    ],
+    summary: "Prior CHD quiz discussion",
+  },
+  chatJson: async () => JSON.stringify({ agents: ["tutor"], token_budget: 600, risk: "low", intent: "answer" }),
+  deps: {
+    ...orchestratorDeps({ topics: {}, cards: [], active_quiz: null }),
+    groundedAnswer: async ({ extractedText }) => {
+      assert.ok(extractedText.includes("Haemoglobin"));
+      return "## Quick answer\nLabs from the upload.\n\n## Explained simply\n- Haemoglobin 12.5 g/dL";
+    },
+    llmReply: async () => {
+      throw new Error("tutor must not run for document-bound follow-up");
+    },
+  },
+});
+assert.match(docFollowUp.text, /Haemoglobin|upload/i);
+assert.doesNotMatch(docFollowUp.text, /segmental|question 18/i);
 
 const { verified } = verifyAgentOutputs([{ agent: "tutor", text: "Test answer." }], plan);
 assert.equal(verified.length, 1);

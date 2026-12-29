@@ -1,5 +1,6 @@
 /** Specialist agents — each returns plain text (composer turns it into spoken script). */
 
+import { DOCUMENT_UNAVAILABLE } from "../documentGrounding.mjs";
 import { briefToSpokenSummary, resolveResearchQuery, topPublicCitations } from "../medicalSearch.mjs";
 import { drugFactsViaMcp, mcpToolsEnabled } from "../mcp/mcpClient.mjs";
 import { resolveStudyMaterial } from "../studyMaterial.mjs";
@@ -17,11 +18,14 @@ export function createVoiceAgents(deps) {
 
   return {
     async tutor(utterance, ctx) {
-      const prompt =
-        `${utterance}\n\nAct as a study coach. Start with a broad, accurate map of the topic (definition, clinical relevance, 2–3 sub-areas). ` +
-        `Then add one sentence asking whether they want to go deeper—and offer specific follow-ups (mechanism, presentation, work-up, treatment, or exam focus). ` +
-        `Never reply with only a question. Do not list PMIDs, numbered references, or source URLs — the app shows top source links separately.`;
-      const text = await llmReply(prompt, ctx.user, ctx.language, ctx.activeFiles, ctx.conversationContext);
+      const text = await llmReply(
+        utterance,
+        ctx.user,
+        ctx.language,
+        ctx.activeFiles,
+        ctx.conversationContext,
+        { channel: ctx.channel || "voice" },
+      );
       return text || "I could not generate a tutor answer. Try rephrasing your question.";
     },
 
@@ -143,7 +147,9 @@ export function createVoiceAgents(deps) {
       if (typeof groundedAnswer !== "function") return null;
       const store = ensurePlatformChannels(readStore());
       const material = pickStudyMaterial(store, ctx.user.user_id, ctx);
-      if (!material?.extractedText) return null;
+      if (!material?.extractedText) {
+        return { text: DOCUMENT_UNAVAILABLE, materialTitle: ctx.activeFiles?.[0] || "Uploaded study material", groundedMiss: true };
+      }
       try {
         const result = await groundedAnswer({
           kind: material.kind || "pdf",

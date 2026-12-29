@@ -1,9 +1,12 @@
+import { shouldBindToUploadedDocuments } from "../studyMaterial.mjs";
+
 const ROUTER_SYSTEM = `You route one medical-student voice turn. Given STUDENT_BRIEF JSON, output a single JSON object:
 { "intent": string, "risk": "low"|"medium"|"high", "agents": string[], "token_budget": number, "resolved_utterance": string, "topic": string }
 
 agents must be chosen from: tutor, quiz, revision, drug, research, case, planner, document
 Rules:
-- Currently attached PDFs, or explicit questions about "my notes" / "this document" -> document (add tutor only if they also want a general explanation)
+- document agent ONLY when the student asks about an upload/report/notes content (not merely because active_files is listed). General "what is cardiology" / "explain ECG" -> tutor even if files were uploaded earlier.
+- Explicit "my notes" / "this document" / "this report" / summarize uploaded file -> document
 - Explain / teach -> tutor (optionally research for evidence; do not use old documents unless the student refers to them)
 - Quiz / test me -> quiz
 - Revise / flashcards -> revision
@@ -21,10 +24,13 @@ Return only JSON.`;
 const ALLOWED_AGENTS = new Set(["tutor", "quiz", "revision", "drug", "research", "case", "planner", "document"]);
 const DRUG_QUERY = /\b(drug|dose|interaction|fda|rxnorm|pharmacology|metformin|lisinopril|aspirin|amoxicillin|atorvastatin|amlodipine|omeprazole|warfarin|heparin|insulin)\b|\b\w+(?:mab|nib|olol|pril|sartan|statin|mycin|cillin)\b/i;
 const RESEARCH_QUERY = /\b(research|papers?|pprs?|publications?|pub\s*med|pom?ed|evidence(?:-based)?|literature|journals?|citations?|sources?|studies|clinical trials?|randomi[sz]ed|rcts?|systematic reviews?|meta-?analys(?:is|es)|guidelines?|recent findings?|latest findings?|real-?world\s+research)\b/i;
-const DOCUMENT_QUERY = /\b(this|that|the|my|uploaded|attached)\s+(document|pdf|file|paper|notes?|slides?|lecture)\b|\bfrom (?:my|the|this|that) (?:notes?|slides?|document|pdf|file)\b/i;
+const DOCUMENT_QUERY = /\b(this|that|the|my|uploaded|attached)\s+(document|pdf|file|paper|notes?|slides?|lecture|report)\b|\bfrom (?:my|the|this|that) (?:notes?|slides?|document|pdf|file|report|upload)\b/i;
 
 function documentRequested(plan, brief) {
-  return Boolean(brief?.active_files?.length || DOCUMENT_QUERY.test(brief?.utterance || plan?.resolved_utterance || ""));
+  const utterance = brief?.utterance || plan?.resolved_utterance || "";
+  const files = brief?.active_files || [];
+  if (shouldBindToUploadedDocuments(utterance, files)) return true;
+  return DOCUMENT_QUERY.test(utterance);
 }
 
 export function attachDocumentAgent(plan, brief) {

@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   buildUpstreamLoginBody,
   cookieHeaderFromSetCookies,
+  filterUpstreamMeCookies,
   flattenUpstreamIdentityBody,
   identityMatchesLoginEmail,
   normalizeLoginEmail,
@@ -15,6 +16,16 @@ import { initStore, readStore, resolveStudentForUpstreamIdentity } from "./stude
 
 test("normalizeLoginEmail lowercases and trims", () => {
   assert.equal(normalizeLoginEmail("  Ada@College.edu "), "ada@college.edu");
+});
+
+test("filterUpstreamMeCookies removes bootstrap cookies", () => {
+  const filtered = filterUpstreamMeCookies([
+    "dkai_boot=1; Path=/",
+    "dkai_session_id=anon; Path=/",
+    "dkai_session=real; Path=/; HttpOnly",
+  ]);
+  assert.equal(filtered.length, 1);
+  assert.match(String(filtered[0]), /dkai_session=real/);
 });
 
 test("cookieHeaderFromSetCookies keeps name=value pairs only", () => {

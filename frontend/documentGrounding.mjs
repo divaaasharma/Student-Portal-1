@@ -2,6 +2,8 @@
  * Grounded document Q&A: retrieve relevant chunks, model outputs claims with quotes,
  * drop any claim whose quote is not a literal substring of the retrieved chunk.
  */
+import { normalizeExtractedDocumentText, normalizeForQuoteMatch } from "./documentTextNormalize.mjs";
+
 const CHUNK_CHARS = 900;
 const CHUNK_OVERLAP = 140;
 const TOP_K = 5;
@@ -17,23 +19,68 @@ const STOP = new Set(
 const ABSTAIN =
   "I could not find enough in this document to answer that safely. Try rephrasing, naming a heading from the file, or ask for an overview of a section that appears in the PDF.";
 
-const CLAIM_SYSTEM =
+export const DOCUMENT_UNAVAILABLE =
+  "I don't have readable text for that uploaded file in this chat. Please attach the PDF again (paperclip), wait for it to load, then ask your question — I'll answer only from that document.";
+
+export const STUDENT_SIMPLE_MARKER = "[[STUDENT_SIMPLE_EXPLANATION]]";
+
+const CLAIM_BASE =
   "You answer medical study questions using ONLY the numbered source chunks. " +
   "Return one JSON object and nothing else. Shape: {\"claims\":[{\"text\":\"...\",\"source_index\":1,\"quote\":\"...\"}]}. " +
   "Rules: source_index matches a chunk number. quote MUST be copied exactly from that chunk (contiguous words). " +
-  "text is a short study answer supported only by quote. At most 5 claims. " +
-  "If chunks do not contain the answer, return {\"claims\":[]}.";
+  "text must be a clear, student-friendly explanation supported only by quote — never add facts beyond the quote. " +
+  "Use short sentences, not dense paragraphs. When you use a medical term, add a brief plain-English gloss in parentheses if the chunk supports it. " +
+  "Optional fields on each claim (only when supported by the quote): \"term\" (jargon label), \"plain\" (simple meaning), \"clinical\" (one-line clinical relevance), \"exam\" (exam pearl). " +
+  "At most 5 claims. No duplicate ideas. If chunks do not contain the answer, return {\"claims\":[]}.";
 
-function normalize(text) {
+const CLAIM_SYSTEM = `${CLAIM_BASE} Write for a typical clinical-year medical student.`;
+
+const CLAIM_SYSTEM_SIMPLE = `${CLAIM_BASE} Write in very simple language for a junior medical student: everyday words, short sentences, immediate term explanations.`;
+
+/** Strip mobile/app markers and isolate the retrieval question. */
+export function parseStudentQuestion(raw) {
+  let question = compactWhitespace(raw);
+  let simple = false;
+  if (question.startsWith(STUDENT_SIMPLE_MARKER)) {
+    simple = true;
+    question = compactWhitespace(question.slice(STUDENT_SIMPLE_MARKER.length));
+  }
+  const studentMatch = /^Student question:\s*([\s\S]*?)(?:\n\n|$)/i.exec(question);
+  if (studentMatch) {
+    question = compactWhitespace(studentMatch[1]);
+  }
+  const overview =
+    /^Provide a document overview/i.test(question) || isDocumentOverviewQuestion(question);
+  return { question, simple, overview };
+}
+
+/** Broad document-summary / structure questions — use spread retrieval, not keyword-only scoring. */
+export function isDocumentOverviewQuestion(question) {
+  const q = String(question || "").trim();
+  if (!q) return false;
+  return /\b(summar(?:y|ize|ise)|overview|brief\s+description|roadmap|outline|structure|table\s+of\s+contents|key\s+findings?|important\s+concepts|what\s+does\s+(?:this|the|my)\s+report|report\s+tell|explain\s+(?:the\s+)?findings?|each\s+section|walk\s+me\s+through)\b/i.test(
+    q,
+  );
+}
+
+function compactWhitespace(text) {
   return String(text || "")
     .replace(/\s+/g, " ")
     .trim();
 }
 
+function paragraphBody(text) {
+  return String(text || "")
+    .split(/\n{2,}/)
+    .map((part) => part.replace(/\s*\n\s*/g, " ").replace(/\s+/g, " ").trim())
+    .filter(Boolean)
+    .join("\n\n");
+}
+
 function keywords(question) {
   return [
     ...new Set(
-      normalize(question)
+      compactWhitespace(question)
         .toLowerCase()
         .replace(/[^a-z0-9\s-]/g, " ")
         .split(/\s+/)
@@ -43,14 +90,14 @@ function keywords(question) {
 }
 
 export function chunkDocumentText(raw) {
-  const text = normalize(raw);
+  const text = normalizeExtractedDocumentText(raw);
   if (!text) return [];
   const paragraphs = text.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean);
   const chunks = [];
   let buffer = "";
 
   function flush() {
-    const piece = normalize(buffer);
+    const piece = paragraphBody(buffer);
     if (piece.length >= 40) chunks.push(piece);
     buffer = "";
   }
@@ -88,16 +135,37 @@ export function scoreChunk(question, chunkText) {
   return density * 0.85 + lengthPenalty * 0.15;
 }
 
-export function retrieveChunks(question, extractedText, { topK = TOP_K } = {}) {
+function spreadOverviewChunks(chunks, topK) {
+  if (!chunks.length) return [];
+  if (chunks.length <= topK) return chunks.map((c, i) => ({ ...c, score: 1 - i * 0.05 }));
+  const indices = new Set([0, Math.floor(chunks.length / 3), Math.floor((2 * chunks.length) / 3), chunks.length - 1]);
+  const picked = [...indices].sort((a, b) => a - b);
+  while (picked.length < topK && picked.length < chunks.length) {
+    const next = picked.length;
+    picked.push(Math.min(chunks.length - 1, Math.floor((next * chunks.length) / (topK + 1))));
+  }
+  return [...new Set(picked)]
+    .slice(0, topK)
+    .map((index, ordinal) => ({ ...chunks[index], score: Math.max(0.5, 1 - ordinal * 0.08) }));
+}
+
+export function retrieveChunks(question, extractedText, { topK = TOP_K, overview = false } = {}) {
   const chunks = chunkDocumentText(extractedText);
   if (!chunks.length) {
     return { hits: [], abstain: true, reason: "empty_document" };
+  }
+  const useOverview = overview || isDocumentOverviewQuestion(question);
+  if (useOverview) {
+    const hits = spreadOverviewChunks(chunks, topK);
+    return { hits, abstain: false, reason: null };
   }
   const scored = chunks
     .map((chunk) => ({ ...chunk, score: scoreChunk(question, chunk.text) }))
     .sort((left, right) => right.score - left.score);
   const best = scored[0]?.score ?? 0;
   if (best < MIN_BEST_SCORE) {
+    const fallback = spreadOverviewChunks(chunks, Math.min(3, topK));
+    if (fallback.length) return { hits: fallback, abstain: false, reason: "low_relevance_spread" };
     return { hits: [], abstain: true, reason: "low_relevance" };
   }
   const hits = scored.filter((row) => row.score >= MIN_HIT_SCORE).slice(0, topK);
@@ -105,10 +173,14 @@ export function retrieveChunks(question, extractedText, { topK = TOP_K } = {}) {
 }
 
 export function quoteInSource(quote, sourceText) {
-  const q = normalize(quote);
-  const src = String(sourceText || "");
+  const rawQ = String(quote || "");
+  const rawSrc = String(sourceText || "");
+  if (!rawQ.trim() || !rawSrc) return false;
+  if (rawSrc.includes(rawQ)) return true;
+  const q = normalizeForQuoteMatch(rawQ);
+  const src = normalizeForQuoteMatch(rawSrc);
   if (!q || !src) return false;
-  if (src.includes(quote) || src.includes(q)) return true;
+  if (src.includes(q)) return true;
   return src.toLowerCase().includes(q.toLowerCase());
 }
 
@@ -119,8 +191,8 @@ export function verifyClaims(claims, hits) {
 
   for (const raw of claims || []) {
     if (!raw || typeof raw !== "object") continue;
-    const text = normalize(raw.text);
-    const quote = normalize(raw.quote);
+    const text = compactWhitespace(raw.text);
+    const quote = compactWhitespace(raw.quote);
     const sourceIndex = Number(raw.source_index);
     if (!text || !quote || !Number.isFinite(sourceIndex)) continue;
     const hit = byOrdinal.get(sourceIndex);
@@ -129,12 +201,20 @@ export function verifyClaims(claims, hits) {
     const key = `${sourceIndex}:${quote.toLowerCase()}`;
     if (seen.has(key)) continue;
     seen.add(key);
+    const term = compactWhitespace(raw.term);
+    const plain = compactWhitespace(raw.plain);
+    const clinical = compactWhitespace(raw.clinical);
+    const exam = compactWhitespace(raw.exam);
     kept.push({
       text,
       quote,
       source_index: sourceIndex,
       chunk_index: hit.index,
       score: hit.score,
+      ...(term ? { term } : {}),
+      ...(plain ? { plain } : {}),
+      ...(clinical ? { clinical } : {}),
+      ...(exam ? { exam } : {}),
     });
   }
   return kept;
@@ -181,23 +261,169 @@ function parseClaimsJson(text) {
   }
 }
 
-function formatAnswer(verified, hits) {
-  const lines = ["## Answer", ""];
-  for (const claim of verified) {
-    lines.push(claim.text);
-    lines.push("");
+function uniqueClaims(verified) {
+  const seen = new Set();
+  const out = [];
+  for (const claim of verified || []) {
+    const key = claim.text.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(claim);
   }
-  lines.push("## Grounded excerpts", "");
-  for (const claim of verified) {
-    lines.push(`> “${claim.quote}”`);
-    lines.push("");
+  return out;
+}
+
+function firstSentences(text, maxSentences = 3) {
+  const parts = String(text || "")
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return parts.slice(0, maxSentences).join(" ").trim();
+}
+
+function claimBullet(claim, { simple } = {}) {
+  const term = claim.term?.trim();
+  const plain = claim.plain?.trim();
+  if (term && plain) {
+    return `- **${term}** — ${plain}`;
   }
-  lines.push("## Source coverage", "");
-  lines.push(
-    `Retrieved ${hits.length} passage${hits.length === 1 ? "" : "s"} from this document (${verified.length} verified claim${verified.length === 1 ? "" : "s"}).`,
+  if (plain && simple) {
+    return `- ${plain}`;
+  }
+  let line = claim.text?.trim() || "";
+  if (line.length > 220) {
+    line = firstSentences(line, 2) || line.slice(0, 200).trim();
+  }
+  return line ? `- ${line}` : "";
+}
+
+function examBullets(claims) {
+  const lines = [];
+  const seen = new Set();
+  for (const claim of claims) {
+    const exam = claim.exam?.trim();
+    if (exam) {
+      const key = exam.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        lines.push(`- ${exam}`);
+      }
+      continue;
+    }
+    const text = claim.text?.trim();
+    if (!text) continue;
+    const key = text.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const short = firstSentences(text, 1);
+    if (short) lines.push(`- ${short}`);
+    if (lines.length >= 5) break;
+  }
+  return lines.join("\n");
+}
+
+function clinicalSection(claims) {
+  const lines = [];
+  const seen = new Set();
+  for (const claim of claims) {
+    const clinical = claim.clinical?.trim();
+    if (!clinical) continue;
+    const key = clinical.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    lines.push(`- ${clinical}`);
+  }
+  return lines.join("\n");
+}
+
+function comparisonTable(claims) {
+  const rows = claims.filter((c) => c.term && c.plain && c.term.toLowerCase() !== c.plain.toLowerCase());
+  if (rows.length < 2 || rows.length > 4) return "";
+  const header = "| Term | In simple words |\n| --- | --- |";
+  const body = rows
+    .slice(0, 4)
+    .map((c) => `| ${c.term.replace(/\|/g, "\\|")} | ${c.plain.replace(/\|/g, "\\|")} |`)
+    .join("\n");
+  return `${header}\n${body}`;
+}
+
+export function formatStudentAnswer(verified, hits, { simple = false, overview = false } = {}) {
+  const claims = uniqueClaims(verified);
+  if (!claims.length) return ABSTAIN;
+
+  if (overview) {
+    const summaryText = firstSentences(claims.map((c) => c.text).join(" "), 3);
+    const findingBullets = claims
+      .slice(0, 5)
+      .map((c) => claimBullet(c, { simple }))
+      .filter(Boolean)
+      .join("\n");
+    const conceptBullets = claims
+      .map((c) => {
+        if (c.term && c.plain) return `- **${c.term}**: ${c.plain}`;
+        return claimBullet(c, { simple });
+      })
+      .filter(Boolean)
+      .slice(0, 6)
+      .join("\n");
+    const exam = examBullets(claims);
+    const lines = [
+      "## Summary",
+      summaryText || claims[0].text,
+      "",
+      "## Key findings",
+      findingBullets || `- ${claims[0].text}`,
+      "",
+      "## Important concepts",
+      conceptBullets || findingBullets || `- ${claims[0].text}`,
+    ];
+    if (exam) {
+      lines.push("", "## Key takeaways & exam points", exam);
+    }
+    lines.push("", "## Supporting excerpts from your document", "");
+    claims.forEach((claim, index) => {
+      const loc = Number.isFinite(claim.chunk_index) ? ` (passage ${claim.chunk_index + 1})` : "";
+      lines.push(`> [${index + 1}]${loc} “${normalizeForQuoteMatch(claim.quote)}”`, "");
+    });
+    lines.push(
+      `_Based on ${hits.length} passage${hits.length === 1 ? "" : "s"} from your upload (${claims.length} verified point${claims.length === 1 ? "" : "s"}). Study aid only — not clinical advice._`,
+    );
+    return lines.join("\n").trim();
+  }
+
+  const quick = firstSentences(
+    claims
+      .slice(0, 2)
+      .map((c) => c.text)
+      .join(" "),
+    3,
   );
-  lines.push("");
-  lines.push("_Study aid only — not clinical advice. Answers are limited to the uploaded file._");
+  const explainBullets = claims
+    .map((c) => claimBullet(c, { simple }))
+    .filter(Boolean)
+    .join("\n");
+  const clinical = clinicalSection(claims);
+  const exam = examBullets(claims);
+  const table = simple ? "" : comparisonTable(claims);
+
+  const lines = ["## Quick answer", quick || claims[0].text, "", "## Explained simply", explainBullets];
+  if (clinical) {
+    lines.push("", "## Clinical context", clinical);
+  }
+  if (table) {
+    lines.push("", "## Terms at a glance", table);
+  }
+  if (exam) {
+    lines.push("", "## Key takeaways & exam points", exam);
+  }
+  lines.push("", "## Supporting excerpts from your document", "");
+  claims.forEach((claim, index) => {
+    const loc = Number.isFinite(claim.chunk_index) ? ` (passage ${claim.chunk_index + 1})` : "";
+    lines.push(`> [${index + 1}]${loc} “${normalizeForQuoteMatch(claim.quote)}”`, "");
+  });
+  lines.push(
+    `_Based on ${hits.length} passage${hits.length === 1 ? "" : "s"} from your upload (${claims.length} verified point${claims.length === 1 ? "" : "s"}). Study aid only — not clinical advice._`,
+  );
   return lines.join("\n").trim();
 }
 
@@ -207,24 +433,27 @@ export async function answerFromSharedDocument({
   openaiChat,
   temperature = 0,
 }) {
-  const q = normalize(question);
+  const parsed = parseStudentQuestion(question);
+  const q = parsed.question;
   if (!q) return ABSTAIN;
 
-  const { hits, abstain } = retrieveChunks(q, extractedText);
+  const { hits, abstain } = retrieveChunks(q, extractedText, { overview: parsed.overview });
   if (abstain || !hits.length) return ABSTAIN;
 
   const sourcesBlock = hits
     .map((hit, ordinal) => `[${ordinal + 1}] (chunk ${hit.index + 1}, score ${hit.score.toFixed(2)})\n${hit.text}`)
     .join("\n\n");
 
+  const claimSystem = parsed.simple ? CLAIM_SYSTEM_SIMPLE : CLAIM_SYSTEM;
+
   let verified = [];
   if (openaiChat) {
     try {
       const raw = await openaiChat({
-        system: CLAIM_SYSTEM,
+        system: claimSystem,
         userContent: `Sources:\n${sourcesBlock}\n\nQuestion: ${q}\n\nJSON:`,
         temperature,
-        max_tokens: 900,
+        max_tokens: 1100,
       });
       verified = verifyClaims(parseClaimsJson(raw), hits);
     } catch (err) {
@@ -237,7 +466,7 @@ export async function answerFromSharedDocument({
   }
 
   if (!verified.length) return ABSTAIN;
-  return formatAnswer(verified, hits);
+  return formatStudentAnswer(verified, hits, { simple: parsed.simple, overview: parsed.overview });
 }
 
 export { ABSTAIN as GROUNDED_DOCUMENT_ABSTAIN };

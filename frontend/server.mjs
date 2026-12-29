@@ -28,6 +28,13 @@ import {
 
 import { authBridgeHealthBlock } from "./authBridgeConfig.mjs";
 import {
+  enrichCaptchaConfigPayload,
+  logCaptchaConfigServed,
+  logTurnstileShellServed,
+  resolveTurnstileChallengeOrigin,
+  resolveTurnstileChallengePageUrl,
+} from "./studentCaptcha.mjs";
+import {
   bridgeUpstreamStudentLogin,
   sendProxyLoginResult,
 } from "./studentUpstreamAuth.mjs";
@@ -90,6 +97,11 @@ app.get("/api/student-portal/health", (_req, res) => {
       model: (process.env.WHISPER_MODEL || "whisper-1").trim(),
       preferred: openai ? "openai-whisper" : "unavailable",
     },
+    assistant: {
+      llm: openai,
+      voice_orchestrator: (process.env.STUDENT_VOICE_ORCHESTRATOR ?? "true").trim().toLowerCase() !== "0" &&
+        (process.env.STUDENT_VOICE_ORCHESTRATOR ?? "true").trim().toLowerCase() !== "false",
+    },
     realtime: {
       direct_ws: "/api/student/messages/ws",
       community_sse: "/api/student/community/channels/:slug/events",
@@ -112,6 +124,14 @@ function setSessionCookie(res, token) {
 
 function clearSessionCookie(res) {
   res.clearCookie(SESSION_COOKIE, { path: "/" });
+}
+
+function portalOriginFromRequest(req) {
+  const configured = String(process.env.PORTAL_PUBLIC_ORIGIN || "").trim().replace(/\/$/, "");
+  if (configured) return configured;
+  const proto = String(req.get("x-forwarded-proto") || req.protocol || "https").split(",")[0].trim();
+  const host = String(req.get("x-forwarded-host") || req.get("host") || "").split(",")[0].trim();
+  return host ? `${proto}://${host}` : "";
 }
 
 async function forwardJson(req, res, upstreamPath) {
@@ -254,6 +274,57 @@ app.get("/auth/me", express.json({ limit: "1mb" }), (req, res, next) => {
     return res.json(loginPayload(user));
   }
   return next();
+});
+
+app.get("/auth/turnstile-shell", (req, res) => {
+  const host = String(req.get("host") || "").split(",")[0].trim();
+  logTurnstileShellServed({ host });
+  res
+    .type("html")
+    .set("cache-control", "no-store")
+    .send(
+      "<!DOCTYPE html><html><head><meta charset=\"utf-8\" /><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\" /></head><body></body></html>",
+    );
+});
+
+app.get("/auth/captcha-config", async (req, res) => {
+  try {
+    const response = await fetch(`${upstream}/auth/captcha-config`, {
+      method: "GET",
+      headers: {
+        accept: "application/json",
+        origin: upstream,
+        referer: `${upstream}/`,
+        host: upstreamHost,
+      },
+    });
+    const text = await response.text();
+    let payload = null;
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      res.status(response.status);
+      const type = response.headers.get("content-type");
+      if (type) res.setHeader("content-type", type);
+      return res.send(text);
+    }
+
+    const portalOrigin = portalOriginFromRequest(req);
+    const challengeOrigin = resolveTurnstileChallengeOrigin({ upstream, portalOrigin });
+    const challengePageUrl = resolveTurnstileChallengePageUrl(challengeOrigin, portalOrigin);
+    const enriched = enrichCaptchaConfigPayload(payload, { challengeOrigin, challengePageUrl });
+    logCaptchaConfigServed({
+      challengeHost: new URL(challengeOrigin).host,
+      challengePageHost: new URL(challengePageUrl).host,
+      portalHost: portalOrigin ? new URL(portalOrigin).host : "",
+      afterFailures: Number(enriched.after_failures) || 0,
+      hasSiteKey: Boolean(String(enriched.site_key || "").trim()),
+    });
+    res.status(response.status).json(enriched);
+  } catch (err) {
+    console.error("[student-captcha] captcha_config_failed", err.message);
+    res.status(502).json({ detail: "Captcha configuration unavailable." });
+  }
 });
 
 // Local student APIs (platform upstream does not expose /api/student/* yet).

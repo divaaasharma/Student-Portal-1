@@ -1,8 +1,19 @@
 import { prepareForSpeech, sweetenLocalText } from "../avaPersona.mjs";
 
+const EMPTY_TUTOR_FALLBACK =
+  "I couldn’t assemble an answer for that. Try asking a clear medical study question — for example, “What is cardiology?” or “Explain heart failure.”";
+
+export function composeChatScript(verifiedOutputs, style) {
+  if (!verifiedOutputs.length) return EMPTY_TUTOR_FALLBACK;
+  if (verifiedOutputs.length === 1) return verifiedOutputs[0].text.trim();
+  const merged = verifiedOutputs.map((row) => row.text).join("\n\n");
+  const limit = style.verbosity === "brief" ? 6000 : 9000;
+  return merged.length <= limit ? merged.trim() : `${merged.slice(0, limit).replace(/\s+\S*$/, "").trim()}…`;
+}
+
 export function composeSpokenScript(verifiedOutputs, style) {
   if (!verifiedOutputs.length) {
-    return prepareForSpeech("I need a bit more detail. What topic should we focus on?");
+    return prepareForSpeech(EMPTY_TUTOR_FALLBACK);
   }
   if (verifiedOutputs.length === 1) {
     return prepareForSpeech(sweetenLocalText(verifiedOutputs[0].text));

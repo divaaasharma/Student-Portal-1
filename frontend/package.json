@@ -41,6 +41,8 @@
     "preview": "vite preview",
     "test:pins": "node messagePins.test.mjs",
     "test:voice": "node voiceStack/voiceStack.test.mjs",
+    "test:document": "node documentGrounding.test.mjs && node studyMaterial.test.mjs",
+    "test:ava-persona": "node avaPersona.test.mjs",
     "test:workflow": "node voiceStack/workflow.test.mjs",
     "test:turn-intent": "node voiceStack/turnIntent.test.mjs",
     "test:ava-memory": "node avaMemory.test.mjs",

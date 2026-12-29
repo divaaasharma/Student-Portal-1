@@ -37,6 +37,24 @@ test("readUpstreamJwtVerifierConfig requires issuer and secret or public key", (
   });
 });
 
+test("readUpstreamJwtVerifierConfig falls back to SECRET_KEY and API_UPSTREAM", () => {
+  const prior = { SECRET_KEY: process.env.SECRET_KEY, UPSTREAM_JWT_SECRET: process.env.UPSTREAM_JWT_SECRET };
+  delete process.env.UPSTREAM_JWT_SECRET;
+  process.env.SECRET_KEY = "platform-shared-secret";
+  process.env.API_UPSTREAM = "https://health.dkaitech.com";
+  try {
+    const config = readUpstreamJwtVerifierConfig();
+    assert.equal(config.configured, true);
+    assert.equal(config.secret, "platform-shared-secret");
+    assert.equal(config.issuer, "https://health.dkaitech.com");
+  } finally {
+    if (prior.SECRET_KEY === undefined) delete process.env.SECRET_KEY;
+    else process.env.SECRET_KEY = prior.SECRET_KEY;
+    if (prior.UPSTREAM_JWT_SECRET === undefined) delete process.env.UPSTREAM_JWT_SECRET;
+    else process.env.UPSTREAM_JWT_SECRET = prior.UPSTREAM_JWT_SECRET;
+  }
+});
+
 test("verifyUpstreamAccessToken accepts a valid HS256 token", async () => {
   await withVerifierEnv(async () => {
     const token = signHs256TestToken(

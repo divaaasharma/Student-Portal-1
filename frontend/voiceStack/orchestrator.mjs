@@ -1,8 +1,8 @@
-import { buildVoiceContext, composerStyle, routerBrief } from "./contextBuilder.mjs";
+﻿import { buildVoiceContext, composerStyle, routerBrief } from "./contextBuilder.mjs";
 import { routeVoiceTurn } from "./router.mjs";
 import { createVoiceAgents, runAgentsParallel } from "./agents.mjs";
 import { verifyAgentOutputs, validateWorkflowReply } from "./verifier.mjs";
-import { composeSpokenScript } from "./composer.mjs";
+import { composeChatScript, composeSpokenScript } from "./composer.mjs";
 import { detectWorkflow, extractQuizTopic, parseQuizAnswer, publicQuizSession } from "./workflow.mjs";
 import {
   classifyTurnIntent,
@@ -11,7 +11,8 @@ import {
   researchTopicsFromContext,
   shouldAnswerImmediately,
 } from "./turnIntent.mjs";
-import { expandDocumentFollowUp } from "../studyMaterial.mjs";
+import { DOCUMENT_UNAVAILABLE } from "../documentGrounding.mjs";
+import { expandDocumentFollowUp, shouldBindToUploadedDocuments } from "../studyMaterial.mjs";
 import { topPublicCitations } from "../medicalSearch.mjs";
 import {
   formatQuizFeedback,
@@ -166,6 +167,7 @@ export async function handleOrchestratedTurn({
   conversationContext,
   chatJson,
   deps,
+  channel = "voice",
 }) {
   const learning = typeof deps.loadAvaLearning === "function"
     ? await deps.loadAvaLearning(user.user_id)
@@ -174,7 +176,13 @@ export async function handleOrchestratedTurn({
   const gradedEarly = await gradeActiveQuizAnswer(utterance, { learning, user, store, deps });
   if (gradedEarly) return gradedEarly;
 
-  const ctx = buildVoiceContext(store, user, utterance, { language, activeFiles, conversationContext, learningState: learning });
+  const ctx = buildVoiceContext(store, user, utterance, {
+    language,
+    activeFiles,
+    conversationContext,
+    learningState: learning,
+    channel,
+  });
   const priorTopics = researchTopicsFromContext(ctx).slice(0, 3);
   const numbered = String(utterance || "").trim().match(/^([1-3])$/);
   if (numbered && priorTopics[Number(numbered[1]) - 1]) {
@@ -192,6 +200,7 @@ export async function handleOrchestratedTurn({
     && preWorkflow.id !== "research"
     && preWorkflow.id !== "drug"
     && preWorkflow.id !== "quiz_start"
+    && !shouldBindToUploadedDocuments(utterance, activeFiles)
     && (shouldAnswerImmediately(utterance, tutorCtx) || preWorkflow.id === "explain")
   ) {
     const agentRegistry = createVoiceAgents(deps);
@@ -371,7 +380,24 @@ export async function handleOrchestratedTurn({
 
   const agentRegistry = createVoiceAgents(deps);
   let outputs = await runAgentsParallel(plan, ctx, plan.agents, agentRegistry);
-  const documentOutput = outputs.find((row) => row.agent === "document");
+  let documentOutput = outputs.find((row) => row.agent === "document");
+  const docBoundTurn =
+    shouldBindToUploadedDocuments(utterance, ctx.activeFiles) && plan.agents.includes("document");
+  if (docBoundTurn) {
+    if (documentOutput?.text) {
+      outputs = outputs.filter((row) => row.agent === "document");
+      documentOutput = outputs[0];
+    } else {
+      return {
+        text: DOCUMENT_UNAVAILABLE,
+        citations: [],
+        tools_used: ["orchestrator", "document"],
+        metrics: { claims_checked: 0, abstain: true },
+        agents: [],
+        learning: { weak_topics: [] },
+      };
+    }
+  }
   const mcpOutputs = outputs.filter((row) => row.mcpUsed);
 
   let evidenceCitations = [];
@@ -409,10 +435,12 @@ export async function handleOrchestratedTurn({
 
   const { verified, metrics } = verifyAgentOutputs(outputs, plan);
   const validated = validateWorkflowReply(workflow.id || plan.intent, verified, citations);
-  const spoken = composeSpokenScript(validated, composerStyle(ctx));
+  const style = composerStyle(ctx);
+  const composed =
+    channel === "chat" ? composeChatScript(validated, style) : composeSpokenScript(validated, style);
 
   return {
-    text: spoken,
+    text: composed,
     citations,
     workflow: workflow.id !== "general" ? workflow.id : plan.intent,
     quiz_session: publicQuizSession(learning.active_quiz),

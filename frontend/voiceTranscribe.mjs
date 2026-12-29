@@ -79,7 +79,7 @@ export async function transcribeClip(data, opts = {}) {
     throw err;
   }
   if (!openaiConfigured()) {
-    const err = new Error("Voice transcription is not configured. Set OPENAI_API_KEY on Render.");
+    const err = new Error("Voice transcription is not available right now. Try typing your question or try again later.");
     err.statusCode = 503;
     throw err;
   }

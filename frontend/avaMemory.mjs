@@ -230,6 +230,29 @@ export async function listAvaSessions(studentId, limit = 50) {
     .map((row) => ({ ...row, messages: store.ava_messages[row.id] || [] }));
 }
 
+export async function getAvaSession(studentId, sessionId) {
+  const sid = cleanId(sessionId);
+  if (!sid) return null;
+  if (await ensureTables()) {
+    const session = await portalDbQuery(
+      `SELECT id, title, summary, preserve_memory, created_at, updated_at
+       FROM ava_sessions WHERE id=$1 AND student_id=$2 AND archived_at IS NULL`,
+      [sid, String(studentId)],
+    );
+    if (!session?.rows[0]) return null;
+    const messages = await portalDbQuery(
+      `SELECT id, role, content, created_at, sequence FROM ava_messages
+       WHERE session_id=$1 ORDER BY sequence ASC`,
+      [sid],
+    );
+    return { ...session.rows[0], messages: messages.rows };
+  }
+  const store = fileMemory();
+  const row = store.ava_sessions[sid];
+  if (!row || row.student_id !== String(studentId) || row.archived_at) return null;
+  return { ...row, messages: store.ava_messages[sid] || [] };
+}
+
 export async function deleteAvaSession(studentId, sessionId) {
   const sid = cleanId(sessionId);
   if (!sid) return false;

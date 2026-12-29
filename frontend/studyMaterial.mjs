@@ -1,4 +1,16 @@
-/** Resolve lecture notes / analyser documents for a student (AVA + voice). */
+/** Resolve lecture notes / analyser documents + session attachment context (AVA + voice). */
+
+const UPLOAD_LINE = /^\s*Uploaded\s+(.+?)\s*$/im;
+const UPLOAD_PAREN = /\(Uploaded\s+([^)]+)\)/gi;
+
+const DOCUMENT_SCOPE =
+  /\b(summar(?:y|ize|ise)|overview|brief\s+description|describe\s+(?:this|the|my)\s+(?:report|document|pdf|file)|what\s+does\s+(?:this|the|my)\s+report|report\s+(?:say|tell|roadmap|outline|structure)|roadmap|key\s+findings?|explain\s+(?:the\s+)?findings?|important\s+concepts|each\s+section|section(?:s)?\s+(?:of|in)\s+(?:this|the|my)\s+(?:report|document)|from\s+(?:this|the|my)\s+(?:upload|uploaded|pdf|document|report)|this\s+(?:report|document|pdf|file|upload)|uploaded\s+(?:report|document|pdf|file)|pathology\s+report|lab\s+report)\b/i;
+
+const DOCUMENT_SCOPE_LOOSE =
+  /\b(the\s+report|my\s+report|that\s+report|this\s+upload|my\s+upload|the\s+upload|correct\s+(?:about|regarding)\s+(?:that|this|the)|what\s+you\s+said\s+about\s+(?:the|this|my)\s+(?:report|document|upload))\b/i;
+
+const EXPLICIT_DOCUMENT_REF =
+  /\b(this|that|the|my|uploaded|attached)\s+(document|pdf|file|paper|notes?|slides?|lecture|report)\b|\bfrom (?:my|the|this|that) (?:notes?|slides?|document|pdf|file|report|upload)\b/i;
 
 export function parseStudyRefs(rawList = []) {
   const names = new Set();
@@ -16,16 +28,79 @@ export function parseStudyRefs(rawList = []) {
   return { names, noteIds, documentIds };
 }
 
-export function activeStudyRefsFromTurns(recentTurns = [], activeFiles = []) {
-  const refs = [...activeFiles];
-  for (const turn of [...recentTurns].reverse()) {
-    const meta = turn.metadata || {};
-    if (meta.active_note_id) refs.push(`note:${meta.active_note_id}`);
-    if (meta.active_document_id) refs.push(`doc:${meta.active_document_id}`);
-    if (Array.isArray(meta.active_files)) refs.push(...meta.active_files);
-    if (refs.length) break;
+export function extractFilenamesFromUserContent(content) {
+  const names = new Set();
+  const text = String(content || "");
+  const line = UPLOAD_LINE.exec(text);
+  if (line?.[1]) names.add(line[1].trim());
+  let match;
+  const re = new RegExp(UPLOAD_PAREN.source, UPLOAD_PAREN.flags);
+  while ((match = re.exec(text))) {
+    if (match[1]?.trim()) names.add(match[1].trim());
   }
-  return [...new Set(refs.map((r) => String(r).trim()).filter(Boolean))];
+  return [...names];
+}
+
+function normalizeFileList(raw) {
+  if (!raw) return [];
+  const list = Array.isArray(raw) ? raw : [raw];
+  return list.map((item) => String(item || "").trim()).filter(Boolean);
+}
+
+/** Collect attachment refs from recent Ava turns (metadata, note:/doc: ids, filenames). */
+export function activeStudyRefsFromTurns(recentTurns = [], activeFiles = []) {
+  const seen = new Set();
+  const ordered = [];
+  const push = (raw) => {
+    const token = String(raw || "").trim();
+    if (!token) return;
+    const key = token.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    ordered.unshift(token);
+  };
+  for (const name of normalizeFileList(activeFiles)) push(name);
+  for (const turn of [...recentTurns].reverse().slice(0, 12)) {
+    const meta = turn?.metadata || {};
+    if (meta.active_note_id) push(`note:${meta.active_note_id}`);
+    if (meta.active_document_id) push(`doc:${meta.active_document_id}`);
+    for (const name of normalizeFileList(meta.active_files)) push(name);
+    if (turn?.role === "user") {
+      for (const name of extractFilenamesFromUserContent(turn.content)) push(name);
+    }
+  }
+  return ordered.slice(-8);
+}
+
+export function mergeActiveFiles(clientFiles, sessionFiles) {
+  const out = [];
+  const seen = new Set();
+  for (const name of [...normalizeFileList(clientFiles), ...normalizeFileList(sessionFiles)]) {
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(name);
+  }
+  return out.slice(-8);
+}
+
+export function resolveSessionActiveFiles(clientFiles, conversationContext) {
+  return mergeActiveFiles(clientFiles, activeStudyRefsFromTurns(conversationContext?.recentTurns || []));
+}
+
+export function isDocumentScopedQuestion(utterance) {
+  const q = String(utterance || "").trim();
+  if (!q) return false;
+  if (DOCUMENT_SCOPE.test(q)) return true;
+  if (DOCUMENT_SCOPE_LOOSE.test(q)) return true;
+  return false;
+}
+
+/** True when answers must stay on uploaded file excerpts (not general tutor knowledge). */
+export function shouldBindToUploadedDocuments(utterance, activeFiles = []) {
+  if (!normalizeFileList(activeFiles).length) return false;
+  if (isDocumentScopedQuestion(utterance)) return true;
+  return EXPLICIT_DOCUMENT_REF.test(String(utterance || ""));
 }
 
 export function resolveStudyMaterial(store, userId, rawList = []) {
@@ -38,65 +113,34 @@ export function resolveStudyMaterial(store, userId, rawList = []) {
   for (const id of noteIds) {
     const note = notes.find((row) => row.id === id);
     const text = String(note?.excerpt || note?.assistant_text || "").trim();
-    if (text) {
-      return {
-        kind: "note",
-        id: note.id,
-        title: note.filename || note.title,
-        extractedText: text,
-        chunkCount: chunkEstimate(text),
-      };
-    }
+    if (text) return materialRow("note", note, text);
   }
 
   for (const id of documentIds) {
     const doc = docs.find((row) => row.id === id);
-    if (doc) {
-      return {
-        kind: doc.kind || "pdf",
-        id: doc.id,
-        title: doc.filename || doc.title,
-        extractedText: doc.extracted_text,
-        chunkCount: chunkEstimate(doc.extracted_text),
-      };
-    }
+    if (doc) return materialRow(doc.kind || "pdf", doc, doc.extracted_text);
   }
 
   if (names.size) {
     const note = notes.find((row) => names.has(String(row.filename || "").toLowerCase()));
     const text = String(note?.excerpt || note?.assistant_text || "").trim();
-    if (text) {
-      return {
-        kind: "note",
-        id: note.id,
-        title: note.filename,
-        extractedText: text,
-        chunkCount: chunkEstimate(text),
-      };
-    }
+    if (text) return materialRow("note", note, text);
     const doc = docs.find((row) => names.has(String(row.filename || row.title || "").toLowerCase()));
-    if (doc) {
-      return {
-        kind: doc.kind || "pdf",
-        id: doc.id,
-        title: doc.filename || doc.title,
-        extractedText: doc.extracted_text,
-        chunkCount: chunkEstimate(doc.extracted_text),
-      };
-    }
+    if (doc) return materialRow(doc.kind || "pdf", doc, doc.extracted_text);
   }
 
-  const latestDoc = docs.sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")))[0];
-  if (latestDoc) {
-    return {
-      kind: latestDoc.kind || "pdf",
-      id: latestDoc.id,
-      title: latestDoc.filename || latestDoc.title,
-      extractedText: latestDoc.extracted_text,
-      chunkCount: chunkEstimate(latestDoc.extracted_text),
-    };
-  }
   return null;
+}
+
+function materialRow(kind, row, extractedText) {
+  return {
+    kind,
+    id: row.id,
+    title: row.filename || row.title,
+    extractedText: String(extractedText || "").trim(),
+    page_count: row.page_count ?? null,
+    chunkCount: chunkEstimate(extractedText),
+  };
 }
 
 function chunkEstimate(text) {
