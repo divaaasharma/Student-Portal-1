@@ -26,6 +26,41 @@ export function verifyAgentOutputs(outputs, plan) {
   return { verified, metrics: { claims_checked: verified.length, abstain: false } };
 }
 
+const PUBMED_URL = /pubmed\.ncbi\.nlm\.nih\.gov/i;
+
+/** Drop cross-agent bleed and enforce research grounding before compose. */
+export function validateWorkflowReply(workflowId, verified, citations = []) {
+  let rows = [...verified];
+  if (!rows.length) return rows;
+
+  if (workflowId === "research") {
+    rows = rows.filter((row) => row.agent === "research");
+    const hasPubMed = citations.some((c) => c?.url && PUBMED_URL.test(c.url));
+    if (!rows.length) {
+      rows = [
+        {
+          agent: "research",
+          text: "PubMed returned no matching papers for that query. Try a narrower medical topic or check spelling.",
+        },
+      ];
+    } else if (!hasPubMed) {
+      rows[0].text += "\n\n_No PubMed link was attached; treat this as general study notes until you verify in your syllabus._";
+    } else {
+      rows[0].text = `${rows[0].text}\n\n_Grounded in PubMed; open the top source link below to read the paper._`;
+    }
+  } else if (workflowId === "explain" || workflowId === "tutor") {
+    rows = rows.filter((row) => row.agent === "tutor" || row.agent === "document");
+  } else if (workflowId === "case") {
+    rows = rows.filter((row) => row.agent === "case");
+  } else if (workflowId === "quiz" || workflowId === "quiz_start") {
+    rows = rows.filter((row) => row.agent === "quiz");
+  } else if (workflowId === "drug") {
+    rows = rows.filter((row) => row.agent === "drug");
+  }
+
+  return rows.length ? rows : verified.slice(0, 1);
+}
+
 function truncateComplete(value, limit) {
   const text = String(value || "").trim();
   if (text.length <= limit) return text;

@@ -113,16 +113,12 @@ export function resolveStudyMaterial(store, userId, rawList = []) {
   for (const id of noteIds) {
     const note = notes.find((row) => row.id === id);
     const text = String(note?.excerpt || note?.assistant_text || "").trim();
-    if (text) {
-      return materialRow("note", note, text);
-    }
+    if (text) return materialRow("note", note, text);
   }
 
   for (const id of documentIds) {
     const doc = docs.find((row) => row.id === id);
-    if (doc) {
-      return materialRow(doc.kind || "pdf", doc, doc.extracted_text);
-    }
+    if (doc) return materialRow(doc.kind || "pdf", doc, doc.extracted_text);
   }
 
   if (names.size) {

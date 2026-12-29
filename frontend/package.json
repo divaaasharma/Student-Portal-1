@@ -10,6 +10,7 @@
     "@types/react": "^18.2.0",
     "@types/react-dom": "^18.2.0",
     "@types/three": "^0.170.0",
+    "@zilliz/milvus2-sdk-node": "^2.6.17",
     "axios": "^1.6.0",
     "bcryptjs": "^3.0.3",
     "cookie-parser": "^1.4.7",
@@ -23,6 +24,7 @@
     "react-dom": "^18.2.0",
     "react-markdown": "^9.0.0",
     "react-router-dom": "^6.21.0",
+    "redis": "^4.7.1",
     "remark-gfm": "^4.0.1",
     "three": "^0.170.0",
     "typescript": "5.8.3",
@@ -41,10 +43,16 @@
     "test:voice": "node voiceStack/voiceStack.test.mjs",
     "test:document": "node documentGrounding.test.mjs && node studyMaterial.test.mjs",
     "test:ava-persona": "node avaPersona.test.mjs",
+    "test:workflow": "node voiceStack/workflow.test.mjs",
+    "test:turn-intent": "node voiceStack/turnIntent.test.mjs",
     "test:ava-memory": "node avaMemory.test.mjs",
     "test:ava-long-memory": "node avaLongTermMemory.test.mjs",
+    "test:memory-pipeline": "node memoryExtractionPipeline.test.mjs",
+    "test:e2e-memory": "node e2e-memory.mjs",
     "test:e2e": "node e2e-portal.mjs",
-    "test:mcp": "node mcp/mcp.test.mjs"
+    "test:mcp": "node mcp/mcp.test.mjs",
+    "test:ava-intent": "node ava/memory.test.mjs",
+    "eval:ava-memory": "node scripts/ava-memory-eval.mjs"
   },
   "devDependencies": {
     "@tailwindcss/typography": "^0.5.20",

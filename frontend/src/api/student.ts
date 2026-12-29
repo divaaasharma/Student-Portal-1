@@ -1,4 +1,5 @@
 import apiClient from "./client";
+import { audioUploadFromBlob } from "../utils/microphone";
 import type {
   StudentAnalyserDocument,
   StudentLibraryDocument,
@@ -862,6 +863,15 @@ export async function addClinicReminder(payload: { title: string; starts_at: str
   await apiClient.post("/api/student/research-companion/appointments", payload);
 }
 
+export type StudentAvaQuizSession = {
+  topic: string;
+  question_index: number;
+  total: number;
+  score: number;
+  stem: string;
+  options: string[];
+};
+
 export type StudentAvaReply = {
   text: string;
   tools_used: string[];
@@ -869,6 +879,8 @@ export type StudentAvaReply = {
   transcript?: string;
   citations?: Array<{ title: string; url: string | null }>;
   learning?: { weak_topics: string[] } | null;
+  quiz_session?: StudentAvaQuizSession | null;
+  workflow?: string | null;
   session_id?: string;
 };
 
@@ -911,6 +923,17 @@ export async function fetchStudentAvaMemoryProfile(): Promise<StudentAvaMemoryPr
   return response.data;
 }
 
+export type StudentAvaRecommendation = {
+  topic: string; reason: string; revision_prompt: string;
+  materials: Array<{ type: string; id: string; title: string }>;
+  references: Array<{ title: string; url: string | null }>;
+};
+
+export async function fetchStudentAvaRecommendations(): Promise<StudentAvaRecommendation[]> {
+  const response = await apiClient.get<{ recommendations: StudentAvaRecommendation[] }>("/api/student/assistant/recommendations");
+  return response.data.recommendations;
+}
+
 export async function updateStudentAvaMemory(memoryId: string, payload: Partial<{ value: string; subject: string; importance: StudentAvaMemory["importance"]; feedback: "useful" | "incorrect" }>): Promise<StudentAvaMemory> {
   const response = await apiClient.patch<{ memory: StudentAvaMemory }>(`/api/student/assistant/memories/${encodeURIComponent(memoryId)}`, payload);
   return response.data.memory;
@@ -947,9 +970,8 @@ export async function sendStudentAvaVoice(
   preserveMemory = true,
 ): Promise<StudentAvaReply> {
   const body = new FormData();
-  const kind = (audio.type || "").toLowerCase();
-  const filename = kind.includes("mp4") || kind.includes("m4a") ? "clip.m4a" : kind.includes("ogg") ? "clip.ogg" : "clip.webm";
-  body.append("audio", audio, filename);
+  const { filename, contentType } = audioUploadFromBlob(audio);
+  body.append("audio", new File([audio], filename, { type: contentType }), filename);
   body.append("language", language);
   body.append("active_files", JSON.stringify(activeFiles ?? []));
   if (sessionId) body.append("session_id", sessionId);

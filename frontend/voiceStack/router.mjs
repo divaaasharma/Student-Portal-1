@@ -16,13 +16,14 @@ Rules:
 - Due cards / spaced repetition / review weak topics -> revision
 - Clinical case -> case
 - Plan / schedule / streak / calendar -> planner
-- Resolve "that", "my notes", "continue" using brief; never invent history
+- Resolve "that", "my notes", "continue", and short follow-ups ("yes mechanism", "tell me more") using brief + recent context; never invent history
+- Never route to clarifying questions — pick tutor and answer; ambiguous medical questions -> tutor
 - High-risk clinical decisions: risk=high, prefer research+tutor, short answer
 Return only JSON.`;
 
 const ALLOWED_AGENTS = new Set(["tutor", "quiz", "revision", "drug", "research", "case", "planner", "document"]);
 const DRUG_QUERY = /\b(drug|dose|interaction|fda|rxnorm|pharmacology|metformin|lisinopril|aspirin|amoxicillin|atorvastatin|amlodipine|omeprazole|warfarin|heparin|insulin)\b|\b\w+(?:mab|nib|olol|pril|sartan|statin|mycin|cillin)\b/i;
-const RESEARCH_QUERY = /\b(research|papers?|pprs?|publications?|pub\s*med|pomed|evidence(?:-based)?|literature|journals?|citations?|sources?|studies|clinical trials?|randomi[sz]ed|rcts?|systematic reviews?|meta-?analys(?:is|es)|guidelines?|recent findings?|latest findings?)\b/i;
+const RESEARCH_QUERY = /\b(research|papers?|pprs?|publications?|pub\s*med|pom?ed|evidence(?:-based)?|literature|journals?|citations?|sources?|studies|clinical trials?|randomi[sz]ed|rcts?|systematic reviews?|meta-?analys(?:is|es)|guidelines?|recent findings?|latest findings?|real-?world\s+research)\b/i;
 const DOCUMENT_QUERY = /\b(this|that|the|my|uploaded|attached)\s+(document|pdf|file|paper|notes?|slides?|lecture|report)\b|\bfrom (?:my|the|this|that) (?:notes?|slides?|document|pdf|file|report|upload)\b/i;
 
 function documentRequested(plan, brief) {
@@ -71,7 +72,7 @@ const FALLBACK_PLAN = (utterance, brief = {}) => {
   else if (DRUG_QUERY.test(u)) agents[0] = "drug";
   else if (RESEARCH_QUERY.test(u) || /\bwhat'?s new\b/.test(u)) agents[0] = "research";
   else if (/\b(case|patient|diagnos)\b/.test(u)) agents[0] = "case";
-  else if (/\b(plan|calendar|streak|schedule)\b/.test(u)) agents[0] = "planner";
+  else if (/\b(study\s+plan|calendar|streak|schedule|dashboard)\b/.test(u)) agents[0] = "planner";
   else if (/\b(this document|my notes|this pdf|attached|uploaded file|lecture notes?|from the slides?)\b/.test(u)) {
     agents.unshift("document");
   }

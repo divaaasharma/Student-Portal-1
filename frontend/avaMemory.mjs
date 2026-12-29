@@ -1,8 +1,10 @@
 import crypto from "crypto";
 import { communityDbEnabled, portalDbQuery } from "./communityDb.mjs";
 import { flushStore, readStore, writeStore } from "./studentStore.mjs";
+import { bumpVersion, cachedByVersion } from "./ava/cache.mjs";
 
 export const AVA_RECENT_TURN_LIMIT = 12;
+const contextScope = (studentId, sessionId) => `ctx:${studentId}:${sessionId}`;
 const SUMMARY_SOURCE_LIMIT = 24;
 const MAX_CONTENT = 12_000;
 let ready;
@@ -153,6 +155,7 @@ export async function appendAvaMessage(studentId, sessionId, role, content, meta
       [id, session.id, role, body, JSON.stringify(metadata || {})],
     );
     await refreshSummary(studentId, session.id);
+    await bumpVersion(contextScope(studentId, session.id));
     return result.rows[0];
   }
   const store = fileMemory();
@@ -163,10 +166,17 @@ export async function appendAvaMessage(studentId, sessionId, role, content, meta
   writeStore(store);
   await flushStore();
   await refreshSummary(studentId, session.id);
+  await bumpVersion(contextScope(studentId, session.id));
   return row;
 }
 
 export async function buildAvaContext(studentId, sessionId, { preserveMemory } = {}) {
+  const sid = normalizeAvaSessionId(sessionId);
+  // Short-term context: keyed by student, so ownership checks done on load still apply.
+  return cachedByVersion(contextScope(studentId, sid), `p:${preserveMemory ?? "default"}`, 300, () => loadAvaContext(studentId, sid, preserveMemory));
+}
+
+async function loadAvaContext(studentId, sessionId, preserveMemory) {
   const session = await ensureSession(studentId, sessionId);
   const enabled = preserveMemory === undefined ? session.preserve_memory !== false : Boolean(preserveMemory);
   if (!enabled) return { sessionId: session.id, preserveMemory: false, summary: "", recentTurns: [] };
@@ -248,6 +258,7 @@ export async function deleteAvaSession(studentId, sessionId) {
   if (!sid) return false;
   if (await ensureTables()) {
     const result = await portalDbQuery("DELETE FROM ava_sessions WHERE id=$1 AND student_id=$2 RETURNING id", [sid, String(studentId)]);
+    await bumpVersion(contextScope(studentId, sid));
     return Boolean(result.rows[0]);
   }
   const store = fileMemory();
@@ -256,5 +267,6 @@ export async function deleteAvaSession(studentId, sessionId) {
   delete store.ava_messages[sid];
   writeStore(store);
   await flushStore();
+  await bumpVersion(contextScope(studentId, sid));
   return true;
 }

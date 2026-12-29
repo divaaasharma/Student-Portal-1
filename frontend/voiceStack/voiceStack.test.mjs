@@ -64,7 +64,8 @@ const orchestratedResearch = await handleOrchestratedTurn({
   },
 });
 assert.deepEqual(orchestratedResearch.plan.agents, ["research"]);
-assert.match(orchestratedResearch.text, /Recent cardiology paper \(2026 Dec\)/i);
+assert.match(orchestratedResearch.text, /Recent cardiology paper/i);
+assert.match(orchestratedResearch.text, /PubMed|retrieved source/i);
 assert.equal(orchestratedResearch.citations[0]?.url, "https://pubmed.ncbi.nlm.nih.gov/12345678/");
 
 const recalledResearch = await handleOrchestratedTurn({
@@ -79,7 +80,7 @@ const recalledResearch = await handleOrchestratedTurn({
   chatJson: async () => JSON.stringify({ agents: ["research"] }),
   deps: { loadAvaLearning: async () => ({ topics: {}, cards: [], active_quiz: null }) },
 });
-assert.match(recalledResearch.text, /saved research activity includes blood pressure/i);
+assert.match(recalledResearch.text, /saved research topics: blood pressure/i);
 assert.deepEqual(recalledResearch.citations, []);
 assert.deepEqual(recalledResearch.tools_used, ["orchestrator", "activity-history"]);
 

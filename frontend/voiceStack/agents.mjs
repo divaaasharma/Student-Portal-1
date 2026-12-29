@@ -1,9 +1,15 @@
 /** Specialist agents — each returns plain text (composer turns it into spoken script). */
 
 import { DOCUMENT_UNAVAILABLE } from "../documentGrounding.mjs";
-import { normalizeResearchQuery } from "../medicalSearch.mjs";
+import { briefToSpokenSummary, resolveResearchQuery, topPublicCitations } from "../medicalSearch.mjs";
 import { drugFactsViaMcp, mcpToolsEnabled } from "../mcp/mcpClient.mjs";
 import { resolveStudyMaterial } from "../studyMaterial.mjs";
+
+function pickStudyMaterial(store, userId, ctx) {
+  if (ctx?.studyMaterial?.extractedText) return ctx.studyMaterial;
+  const refs = [...(ctx?.activeStudyRefs || []), ...(Array.isArray(ctx?.activeFiles) ? ctx.activeFiles : [])];
+  return resolveStudyMaterial(store, userId, refs);
+}
 
 export function createVoiceAgents(deps) {
   const { llmReply, buildResearchBrief, groundedAnswer, readStore, ensurePlatformChannels } = deps;
@@ -23,27 +29,16 @@ export function createVoiceAgents(deps) {
       return text || "I could not generate a tutor answer. Try rephrasing your question.";
     },
 
-    async quiz(utterance, ctx) {
-      const topic =
-        ctx.weak_topics?.[0] ||
-        ctx.interests?.[0] ||
-        ctx.topic ||
-        utterance.replace(/quiz me on/i, "").trim() ||
-        "today's topic";
-      const text = await llmReply(
-        `Create a single vivid clinical vignette question (no answer yet) on: ${topic}. Max 3 sentences.`,
-        ctx.user,
-        ctx.language,
-        [],
-      );
-      return text || `Quiz on ${topic}: What is the most likely diagnosis and first-line management?`;
+    async quiz() {
+      return "Say “generate a quiz on …” for structured multiple-choice questions.";
     },
 
     async revision(utterance, ctx) {
-      const topic = ctx.weak_topics?.[0] || ctx.topic || utterance;
+      const topic = ctx.gap_topics?.[0] || ctx.weak_topics?.[0] || ctx.topic || utterance;
       return (
         (await llmReply(
-          `Give 3 bullet revision facts a medical student should remember about: ${topic}. Very concise.`,
+          `Give 3 bullet revision facts a medical student should remember about: ${topic}. Very concise. ` +
+            `End by asking if they want a deeper dive on one of those points.`,
           ctx.user,
           ctx.language,
           [],
@@ -80,7 +75,8 @@ export function createVoiceAgents(deps) {
         }
       }
       const text = await llmReply(
-          `${utterance}${toolContext}\n\nAnswer with mechanism, indications, key contraindications, and always say to verify with official formularies — not prescribing advice.`,
+          `${utterance}${toolContext}\n\nAnswer with mechanism, indications, key contraindications, and always say to verify with official formularies — not prescribing advice. ` +
+            `Do not list numbered references or URLs in your reply; top source links are shown separately.`,
           ctx.user,
           ctx.language,
           [],
@@ -94,20 +90,15 @@ export function createVoiceAgents(deps) {
     async research(utterance, ctx) {
       if (typeof buildResearchBrief === "function") {
         try {
-          const query = normalizeResearchQuery(utterance);
+          const query = resolveResearchQuery(utterance, ctx.conversationContext || { recent_turns: ctx.recent_turns });
           const result = await buildResearchBrief(query, "synthesis");
           const brief = result?.brief;
-          if (brief?.body && brief?.sources?.length) {
-            const citations = brief.sources.slice(0, 5).map((source) => ({
-              title: source.title,
-              url: source.url,
-            }));
-            const papers = brief.sources.slice(0, 5).map((source, index) => {
-              const date = source.published ? ` (${source.published})` : "";
-              return `${index + 1}. ${source.title}${date}`;
-            });
+          if (brief?.sources?.length) {
+            const citations = topPublicCitations(brief.sources);
+            const summary = briefToSpokenSummary(brief);
+            const lead = result.notice || `Summary from ${brief.sources.length} retrieved source${brief.sources.length === 1 ? "" : "s"}.`;
             return {
-              text: `${result.notice || `Retrieved ${papers.length} research papers.`}\n\n${papers.join("\n")}`,
+              text: summary ? `${lead}\n\n${summary}` : lead,
               mcpUsed: result?.retrieval?.pubmedVia === "mcp",
               citations,
               researchUsed: true,
@@ -155,7 +146,7 @@ export function createVoiceAgents(deps) {
     async document(utterance, ctx, plan) {
       if (typeof groundedAnswer !== "function") return null;
       const store = ensurePlatformChannels(readStore());
-      const material = resolveStudyMaterial(store, ctx.user.user_id, ctx.activeFiles);
+      const material = pickStudyMaterial(store, ctx.user.user_id, ctx);
       if (!material?.extractedText) {
         return { text: DOCUMENT_UNAVAILABLE, materialTitle: ctx.activeFiles?.[0] || "Uploaded study material", groundedMiss: true };
       }

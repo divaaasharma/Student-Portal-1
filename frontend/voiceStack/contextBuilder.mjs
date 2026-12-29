@@ -39,6 +39,8 @@ export function buildVoiceContext(
     saved_notes_count: pins,
     recent_research: briefList.map((b) => b.question || b.title).filter(Boolean).slice(-5),
     weak_topics: weakTopics,
+    gap_topics: (conversationContext?.gaps || []).map((row) => row.topic),
+    quiz: {},
     days_to_exam: null,
     verbosity: "brief",
     conversationContext,
@@ -46,6 +48,8 @@ export function buildVoiceContext(
     recent_turns: conversationContext?.recentTurns || [],
     memories: conversationContext?.memories || [],
     activities: conversationContext?.activities || [],
+    studyMaterial: conversationContext?.studyMaterial || null,
+    activeStudyRefs: conversationContext?.activeStudyRefs || [],
   };
 }
 

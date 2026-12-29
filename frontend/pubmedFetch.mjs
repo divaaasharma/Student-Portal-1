@@ -35,10 +35,14 @@ async function attachPubMedAbstracts(sources) {
   const response = await fetch(url, { headers: { accept: "application/xml" } });
   if (!response.ok) return sources;
   const xml = await response.text();
-  const abstracts = new Map();
+  const meta = new Map();
   for (const chunk of xml.split(/<PubmedArticle[\s>]/)) {
     const pmid = chunk.match(/<PMID[^>]*>(\d+)<\/PMID>/)?.[1];
     if (!pmid) continue;
+    const doi =
+      chunk.match(/<ArticleId IdType="doi">([^<]+)<\/ArticleId>/)?.[1]
+      || chunk.match(/<ELocationID EIdType="doi"[^>]*>([^<]+)<\/ELocationID>/)?.[1]
+      || "";
     const block = chunk.match(/<Abstract>([\s\S]*?)<\/Abstract>/)?.[1] || "";
     const text = [...block.matchAll(/<AbstractText([^>]*)>([\s\S]*?)<\/AbstractText>/g)]
       .map((match) => {
@@ -49,11 +53,14 @@ async function attachPubMedAbstracts(sources) {
       })
       .filter(Boolean)
       .join(" ");
-    if (text) abstracts.set(pmid, text.slice(0, 2000));
+    const row = { abstract: text ? text.slice(0, 2000) : "", doi: doi.trim() };
+    meta.set(pmid, row);
   }
   return sources.map((source) => {
-    const abstract = source.pmid ? abstracts.get(String(source.pmid)) : "";
-    return abstract ? { ...source, content: abstract } : source;
+    const extra = source.pmid ? meta.get(String(source.pmid)) : null;
+    if (!extra) return source;
+    const content = extra.abstract || source.content;
+    return { ...source, content, doi: extra.doi || source.doi || null };
   });
 }
 
@@ -97,6 +104,9 @@ export async function searchPubMed(query, { maxResults = MAX_ANSWERS } = {}) {
       content,
       published,
       pmid: String(pmid),
+      journal: journal || null,
+      authors: authors || null,
+      doi: null,
     });
   }
   try {
