@@ -87,6 +87,22 @@ const step1 = await handleOrchestratedTurn({
 });
 assert.ok(step1.quiz_session?.options?.length === 4, "structured MCQ options");
 assert.equal(step1.workflow, "quiz_start");
+assert.match(step1.text, /A\.\s+Gram/i, "options visible in chat text");
+
+const step1b = await handleOrchestratedTurn({
+  utterance: "B",
+  user: { user_id: "t1", full_name: "Test", interests: [] },
+  store: {},
+  language: "en",
+  activeFiles: [],
+  conversationContext: null,
+  chatJson,
+  deps,
+});
+assert.equal(step1b.workflow, "quiz_answer", "letter answer grades quiz");
+assert.match(step1b.text, /Correct|Not quite/i);
+assert.ok(step1b.quiz_session?.question_index === 1 || /Quiz complete/i.test(step1b.text), "advances or finishes");
+assert.doesNotMatch(step1b.text, /Quiz on pathology — 3 multiple-choice/i, "must not restart quiz");
 
 const step2 = await handleOrchestratedTurn({
   utterance: "I want to search real-world research papers based on pathology. Give me data from PubMed.",

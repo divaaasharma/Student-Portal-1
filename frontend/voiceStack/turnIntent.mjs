@@ -16,6 +16,9 @@ export function recentTurnLines(recentTurns = [], limit = 6) {
 
 export function ruleClassifyTurnIntent(utterance, ctx = {}) {
   const text = String(utterance || "").trim();
+  if (ctx.active_quiz?.phase === "asking" && /^[A-D]$/i.test(text)) {
+    return { intent: "quiz_answer", topic_source: "explicit", topic: text.toUpperCase(), confidence: 1, clarify_question: "" };
+  }
   const lower = text.toLowerCase();
   const topics = researchTopicsFromContext(ctx);
   const wantsQuiz = /\b(quiz|mcqs?|test\s+me|multiple\s+choice)\b/i.test(text);
@@ -68,7 +71,8 @@ export function ruleClassifyTurnIntent(utterance, ctx = {}) {
 
 export async function classifyTurnIntent(utterance, ctx = {}, chatJson = null) {
   const ruled = ruleClassifyTurnIntent(utterance, ctx);
-  if (ruled.confidence >= 0.85 || !chatJson) return ruled;
+  if (ruled.intent === "quiz_answer" || ruled.confidence >= 0.85 || !chatJson) return ruled;
+  if (/^[A-D]$/i.test(String(utterance || "").trim())) return ruled;
 
   const system =
     "Classify the latest student message using recent turns. Return JSON only: " +
