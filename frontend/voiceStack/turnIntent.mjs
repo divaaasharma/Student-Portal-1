@@ -14,8 +14,42 @@ export function recentTurnLines(recentTurns = [], limit = 6) {
   return (recentTurns || []).slice(-limit).map((row) => `${row.role}: ${String(row.content || "").slice(0, 280)}`);
 }
 
+/** Direct teaching questions must reach the tutor, not clarify / research-history shortcuts. */
+export function isTeachOrExplainRequest(text) {
+  const u = String(text || "").trim();
+  if (!u) return false;
+  if (/\b(what\s+are\s+my|my\s+interests|who\s+am\s+i|my\s+profile|what\s+exam|what\s+do\s+you\s+remember|my\s+memories)\b/i.test(u)) {
+    return false;
+  }
+  return (
+    /\b(explain|what\s+is|what\s+are|how\s+does|how\s+do|teach\s+me|help\s+me\s+understand|tell\s+me\s+about|describe)\b/i.test(u)
+    || /\b(i\s+want\s+to\s+)?study\b/i.test(u)
+    || /\b(i\s+want\s+to\s+(?:learn|study)|want\s+to\s+learn|learn\s+(?:about|how)\s+)/i.test(u)
+    || /\b(can|could)\s+you\s+explain\b/i.test(u)
+    || /\bcan\s+explain\b/i.test(u)
+    || (/\b(heart\s+failure|ecg|ekg|diabetes|cardiology|pathology|anatomy)\b/i.test(u)
+      && /\b(explain|what\s+is|learn|study|tell\s+me|aspects?)\b/i.test(u))
+    || /\baspects?\s+of\b/i.test(u)
+    || (/\b(answer|explain)\b/i.test(u) && /\b(don't|do not)\s+know\s+any\s+research\b/i.test(u))
+  );
+}
+
+function isResearchHistoryRecall(text) {
+  const u = String(text || "").trim();
+  if (isTeachOrExplainRequest(u)) return false;
+  if (/\b(don't|do not)\s+know\s+any\s+research\b/i.test(u)) return false;
+  const historyRef = /\b(previously|earlier|before|last\s+time|what\s+i\s+searched|pehle|pahle|maine|kri\s+thi|kiya\s+tha)\b/i.test(u);
+  if (/\b(what\s+did\s+i\s+research|my\s+(?:saved\s+)?research|research\s+i\s+did|research\s+activity|revisit\s+(?:my\s+)?research)\b/i.test(u)) {
+    return true;
+  }
+  return historyRef && /\b(research(?:ed|ing)?|pubmed|papers?|literature)\b/i.test(u);
+}
+
 export function ruleClassifyTurnIntent(utterance, ctx = {}) {
   const text = String(utterance || "").trim();
+  if (isTeachOrExplainRequest(text)) {
+    return { intent: "general", topic_source: "none", topic: "", confidence: 0.95, clarify_question: "" };
+  }
   if (ctx.active_quiz?.phase === "asking" && /^[A-D]$/i.test(text)) {
     return { intent: "quiz_answer", topic_source: "explicit", topic: text.toUpperCase(), confidence: 1, clarify_question: "" };
   }
@@ -34,12 +68,13 @@ export function ruleClassifyTurnIntent(utterance, ctx = {}) {
     };
   }
   if (wantsQuiz) {
+    const topic = extractQuizTopic(text) || "";
     return {
       intent: "quiz",
-      topic_source: extractQuizTopic(text) ? "explicit" : "none",
-      topic: extractQuizTopic(text) || "",
-      confidence: extractQuizTopic(text) ? 0.88 : 0.55,
-      clarify_question: extractQuizTopic(text) ? "" : "What topic should I quiz you on?",
+      topic_source: topic ? "explicit" : "none",
+      topic,
+      confidence: topic ? 0.88 : 0.75,
+      clarify_question: "",
     };
   }
 
@@ -62,40 +97,53 @@ export function ruleClassifyTurnIntent(utterance, ctx = {}) {
     return { intent: "progress", topic_source: "none", topic: "", confidence: 0.85, clarify_question: "" };
   }
 
-  if (/\b(research(?:ed|ing)?|pubmed|papers?|literature)\b/i.test(text) && historyRef) {
+  if (isResearchHistoryRecall(text)) {
     return { intent: "research", topic_source: "history", topic: "", confidence: 0.8, clarify_question: "" };
   }
 
   return { intent: "general", topic_source: "none", topic: "", confidence: 0.4, clarify_question: "" };
 }
 
+function llmIntentRoutingEnabled() {
+  return /^(1|true|yes)$/i.test(String(process.env.STUDENT_AVA_INTENT_LLM || ""));
+}
+
 export async function classifyTurnIntent(utterance, ctx = {}, chatJson = null) {
+  if (isTeachOrExplainRequest(utterance)) {
+    return { intent: "general", topic_source: "none", topic: "", confidence: 0.95, clarify_question: "" };
+  }
   const ruled = ruleClassifyTurnIntent(utterance, ctx);
-  if (ruled.intent === "quiz_answer" || ruled.confidence >= 0.85 || !chatJson) return ruled;
+  if (!llmIntentRoutingEnabled() || !chatJson || ruled.intent === "quiz_answer" || ruled.confidence >= 0.85) {
+    return ruled;
+  }
   if (/^[A-D]$/i.test(String(utterance || "").trim())) return ruled;
 
   const system =
-    "Classify the latest student message using recent turns. Return JSON only: " +
-    '{"intent":"quiz|roadmap|profile_update|progress|research|clarify|general","topic_source":"explicit|history|none","topic":"","confidence":0.0,"clarify_question":""}. ' +
-    "quiz+past research -> topic_source history. NEET/USMLE student identity -> profile_update. roadmap request -> roadmap. " +
-    "Low confidence -> clarify with one short question, intent clarify.";
-
-  const userPayload = JSON.stringify({
-    recent_turns: recentTurnLines(ctx.recent_turns || ctx.recentTurns),
-    research_topics: researchTopicsFromContext(ctx),
-    utterance,
-  });
+    "Classify the student message. Return JSON only: " +
+    '{"intent":"quiz|roadmap|profile_update|progress|research|general","topic_source":"explicit|history|none","topic":"","confidence":0.0}. ' +
+    "Never use clarify. Teaching or explain questions -> general. Quiz without a topic -> quiz with topic_source none.";
 
   try {
-    const raw = await chatJson({ system, userContent: userPayload, temperature: 0.1 });
+    const raw = await chatJson({
+      system,
+      userContent: JSON.stringify({
+        recent_turns: recentTurnLines(ctx.recent_turns || ctx.recentTurns),
+        research_topics: researchTopicsFromContext(ctx),
+        utterance,
+      }),
+      temperature: 0.1,
+    });
     const parsed = JSON.parse(String(raw || "{}").replace(/^```json\s*|\s*```$/g, ""));
-    const intent = INTENTS.has(parsed.intent) ? parsed.intent : ruled.intent;
+    let intent = INTENTS.has(parsed.intent) && parsed.intent !== "clarify" ? parsed.intent : ruled.intent;
+    if (intent === "research" && parsed.topic_source === "history" && !isResearchHistoryRecall(utterance)) {
+      intent = "general";
+    }
     return {
       intent,
       topic_source: ["explicit", "history", "none"].includes(parsed.topic_source) ? parsed.topic_source : ruled.topic_source,
       topic: String(parsed.topic || "").trim().slice(0, 120),
       confidence: Math.min(1, Math.max(0, Number(parsed.confidence) || ruled.confidence)),
-      clarify_question: String(parsed.clarify_question || "").trim().slice(0, 240),
+      clarify_question: "",
     };
   } catch {
     return ruled;

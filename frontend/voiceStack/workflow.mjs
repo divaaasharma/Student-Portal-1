@@ -10,7 +10,8 @@ const QUIZ_START_RE =
 const CASE_RE =
   /\b(clinical\s+case|case\s+stud(?:y|ies)|patient\s+presents|vignette|simulate\s+(?:a\s+)?case)\b/i;
 const EXPLAIN_RE =
-  /\b(explain|what\s+is|what\s+are|describe|teach\s+me|help\s+me\s+understand|how\s+does)\b/i;
+  /\b(explain|what\s+is|what\s+are|describe|teach\s+me|help\s+me\s+understand|how\s+does|can\s+explain)\b/i;
+const STUDY_TOPIC_RE = /\b(i\s+want\s+to\s+)?study\b/i;
 const DRUG_RE =
   /\b(drug|dose|dosing|interaction|pharmacology|mechanism\s+of\s+action)\b|\b\w+(?:mab|nib|olol|pril|sartan|statin|mycin|cillin)\b/i;
 const PLANNER_RE = /\b(study\s+plan|calendar|streak|schedule|remind|planner|dashboard)\b/i;
@@ -65,7 +66,7 @@ export function detectWorkflow(utterance, state = {}) {
   if (CASE_RE.test(lower) && !RESEARCH_RE.test(lower)) {
     return { id: "case", agents: WORKFLOW_AGENTS.case, clearQuiz: true, exclusive: true };
   }
-  if (EXPLAIN_RE.test(lower) && !RESEARCH_RE.test(lower) && !QUIZ_START_RE.test(lower)) {
+  if ((EXPLAIN_RE.test(lower) || STUDY_TOPIC_RE.test(lower)) && !/\bmy\s+interests\b/.test(lower) && !RESEARCH_RE.test(lower) && !QUIZ_START_RE.test(lower)) {
     return { id: "explain", agents: WORKFLOW_AGENTS.explain, clearQuiz: true, exclusive: true };
   }
   if (DRUG_RE.test(lower) && !RESEARCH_RE.test(lower)) {

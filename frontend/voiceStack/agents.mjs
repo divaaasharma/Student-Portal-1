@@ -17,7 +17,9 @@ export function createVoiceAgents(deps) {
 
   return {
     async tutor(utterance, ctx) {
-      const text = await llmReply(utterance, ctx.user, ctx.language, ctx.activeFiles, ctx.conversationContext);
+      const prompt =
+        `${utterance}\n\nGive a direct study answer for a medical student. Do not reply with only a clarifying question; teach the topic briefly with accurate points.`;
+      const text = await llmReply(prompt, ctx.user, ctx.language, ctx.activeFiles, ctx.conversationContext);
       return text || "I could not generate a tutor answer. Try rephrasing your question.";
     },
 
