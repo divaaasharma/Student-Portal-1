@@ -82,13 +82,17 @@ export function formatQuizIntro(session) {
   return `Quiz on ${session.topic} — ${total} multiple-choice question${total === 1 ? "" : "s"}. Pick A–D below; answers are revealed after you submit.`;
 }
 
+export function formatQuestionBlock(session, index = session?.current_index || 0) {
+  const question = session?.questions?.[index];
+  if (!question) return "";
+  const n = index + 1;
+  const opts = question.options.map((opt, i) => `${String.fromCharCode(65 + i)}. ${opt}`).join("\n");
+  return `Question ${n} of ${session.questions.length}:\n${question.stem}\n\n${opts}`;
+}
+
 export function formatQuizFeedback(feedback, session) {
   const verdict = feedback.correct ? "Correct." : `Not quite. The best answer is: ${feedback.correct_option}.`;
   const lines = [`${verdict} ${feedback.explanation}`];
-  if (session) {
-    const n = (session.current_index || 0) + 1;
-    lines.push(`\nQuestion ${n} of ${session.questions.length}:`);
-    lines.push(session.questions[session.current_index].stem);
-  }
+  if (session) lines.push(`\n${formatQuestionBlock(session)}`);
   return lines.join("\n");
 }

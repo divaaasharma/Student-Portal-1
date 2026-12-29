@@ -9,6 +9,7 @@ import { expandDocumentFollowUp } from "../studyMaterial.mjs";
 import {
   formatQuizFeedback,
   formatQuizIntro,
+  formatQuestionBlock,
   generateQuizQuestions,
   gradeQuizAnswer,
   startQuizSession,
@@ -71,15 +72,14 @@ async function startQuizForTopic(topic, { learning, user, store, chatJson, deps,
   learning.active_quiz = startQuizSession(topic, questions);
   if (typeof deps.saveAvaLearning === "function") await deps.saveAvaLearning(user.user_id, learning);
   else deps.writeStore?.(store);
-  const first = learning.active_quiz.questions[0];
   return {
-    text: `${formatQuizIntro(learning.active_quiz)}\n\nQuestion 1 of ${learning.active_quiz.questions.length}:\n${first.stem}`,
+    text: `${formatQuizIntro(learning.active_quiz)}\n\n${formatQuestionBlock(learning.active_quiz, 0)}`,
     citations: [],
     quiz_session: publicQuizSession(learning.active_quiz),
     tools_used: ["orchestrator", "quiz", "intent"],
     workflow: workflowId,
     metrics: { claims_checked: questions.length, abstain: false },
-    agents: [{ agent: "quiz", text: first.stem }],
+    agents: [{ agent: "quiz", text: formatQuestionBlock(learning.active_quiz, 0) }],
     learning: { weak_topics: [] },
   };
 }
@@ -126,6 +126,42 @@ async function handleQuizIntent(intent, ctx, utterance, { learning, user, store,
   return startQuizForTopic(topic, { learning, user, store, chatJson, deps });
 }
 
+async function gradeActiveQuizAnswer(utterance, { learning, user, store, deps }) {
+  if (learning.active_quiz?.phase !== "asking") return null;
+  const session = learning.active_quiz;
+  const question = session.questions?.[session.current_index || 0];
+  const chosen = parseQuizAnswer(utterance, question);
+  if (chosen == null) return null;
+  const graded = gradeQuizAnswer(session, chosen);
+  updateMastery(learning, session.topic, graded.feedback.correct);
+  await deps.logQuizAnswer?.(session.topic, graded.feedback.correct);
+  if (graded.done) {
+    learning.active_quiz = null;
+  } else {
+    learning.active_quiz = graded.session;
+  }
+  if (typeof deps.saveAvaLearning === "function") await deps.saveAvaLearning(user.user_id, learning);
+  else deps.writeStore?.(store);
+  const text = graded.summary
+    ? `${formatQuizFeedback(graded.feedback, null)}\n\n${graded.summary}`
+    : formatQuizFeedback(graded.feedback, graded.session);
+  return {
+    text,
+    citations: [],
+    quiz_session: publicQuizSession(learning.active_quiz),
+    tools_used: ["orchestrator", "quiz", "mastery"],
+    workflow: "quiz_answer",
+    metrics: { claims_checked: 1, abstain: false },
+    agents: [{ agent: "quiz", text }],
+    learning: {
+      weak_topics: Object.entries(learning.topics)
+        .sort((a, b) => a[1].mastery - b[1].mastery)
+        .slice(0, 3)
+        .map(([topic]) => topic),
+    },
+  };
+}
+
 /**
  * Orchestrator: Router -> parallel agents -> Verifier -> Composer
  * (matches the architecture diagram; voice gateway supplies text turns.)
@@ -144,6 +180,9 @@ export async function handleOrchestratedTurn({
     ? await deps.loadAvaLearning(user.user_id)
     : legacyLearningState(store, user.user_id);
   utterance = expandDocumentFollowUp(utterance, conversationContext?.studyMaterial);
+  const gradedEarly = await gradeActiveQuizAnswer(utterance, { learning, user, store, deps });
+  if (gradedEarly) return gradedEarly;
+
   const ctx = buildVoiceContext(store, user, utterance, { language, activeFiles, conversationContext, learningState: learning });
   const priorTopics = researchTopicsFromContext(ctx).slice(0, 3);
   const numbered = String(utterance || "").trim().match(/^([1-3])$/);
@@ -159,8 +198,35 @@ export async function handleOrchestratedTurn({
     recent_turns: ctx.recent_turns,
     recent_research: ctx.recent_research,
     activities: ctx.activities,
+    active_quiz: learning.active_quiz,
   }, chatJson);
 
+  if (turnIntent.intent === "quiz_answer") {
+    const graded = await gradeActiveQuizAnswer(utterance, { learning, user, store, deps });
+    if (graded) return graded;
+    return {
+      text: "Pick A, B, C, or D for the current question, or say “cancel quiz” to switch tasks.",
+      citations: [],
+      quiz_session: publicQuizSession(learning.active_quiz),
+      tools_used: ["orchestrator", "quiz"],
+      workflow: "quiz_answer",
+      metrics: { claims_checked: 0, abstain: false },
+      agents: [],
+      learning: { weak_topics: [] },
+    };
+  }
+  if (turnIntent.intent === "quiz" && learning.active_quiz?.phase === "asking") {
+    return {
+      text: "You’re already in a quiz — pick A, B, C, or D for the current question, or say “cancel quiz”.",
+      citations: [],
+      quiz_session: publicQuizSession(learning.active_quiz),
+      tools_used: ["orchestrator", "quiz"],
+      workflow: "quiz_answer",
+      metrics: { claims_checked: 0, abstain: false },
+      agents: [],
+      learning: { weak_topics: [] },
+    };
+  }
   if (turnIntent.intent === "quiz") {
     return handleQuizIntent(turnIntent, ctx, utterance, { learning, user, store, chatJson, deps });
   }
@@ -255,48 +321,17 @@ export async function handleOrchestratedTurn({
   }
 
   if (workflow.id === "quiz_answer" && learning.active_quiz?.phase === "asking") {
-    const session = learning.active_quiz;
-    const question = session.questions?.[session.current_index || 0];
-    const chosen = parseQuizAnswer(utterance, question);
-    if (chosen == null) {
-      return {
-        text: "Pick A, B, C, or D for the current question, or say “cancel quiz” to switch tasks.",
-        citations: [],
-        quiz_session: publicQuizSession(session),
-        tools_used: ["orchestrator", "quiz"],
-        workflow: workflow.id,
-        metrics: { claims_checked: 0, abstain: false },
-        agents: [],
-        learning: { weak_topics: [] },
-      };
-    }
-    const graded = gradeQuizAnswer(session, chosen);
-    updateMastery(learning, session.topic, graded.feedback.correct);
-    await deps.logQuizAnswer?.(session.topic, graded.feedback.correct);
-    if (graded.done) {
-      learning.active_quiz = null;
-    } else {
-      learning.active_quiz = graded.session;
-    }
-    if (typeof deps.saveAvaLearning === "function") await deps.saveAvaLearning(user.user_id, learning);
-    else deps.writeStore?.(store);
-    const text = graded.summary
-      ? `${formatQuizFeedback(graded.feedback, null)}\n\n${graded.summary}`
-      : formatQuizFeedback(graded.feedback, graded.session);
+    const graded = await gradeActiveQuizAnswer(utterance, { learning, user, store, deps });
+    if (graded) return graded;
     return {
-      text,
+      text: "Pick A, B, C, or D for the current question, or say “cancel quiz” to switch tasks.",
       citations: [],
       quiz_session: publicQuizSession(learning.active_quiz),
-      tools_used: ["orchestrator", "quiz", "mastery"],
+      tools_used: ["orchestrator", "quiz"],
       workflow: workflow.id,
-      metrics: { claims_checked: 1, abstain: false },
-      agents: [{ agent: "quiz", text }],
-      learning: {
-        weak_topics: Object.entries(learning.topics)
-          .sort((a, b) => a[1].mastery - b[1].mastery)
-          .slice(0, 3)
-          .map(([topic]) => topic),
-      },
+      metrics: { claims_checked: 0, abstain: false },
+      agents: [],
+      learning: { weak_topics: [] },
     };
   }
 
