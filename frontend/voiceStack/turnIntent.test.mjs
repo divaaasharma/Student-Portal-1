@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { ruleClassifyTurnIntent, profileExamFromUtterance } from "./turnIntent.mjs";
+import { isTeachOrExplainRequest, ruleClassifyTurnIntent, profileExamFromUtterance } from "./turnIntent.mjs";
 
 const ctx = {
   activities: [{ source: "medical_research", topic_text: "hypertension in pregnancy" }],
@@ -19,5 +19,15 @@ assert.match(profileExamFromUtterance("I am NEET PG student"), /NEET/i);
 
 const researchOnly = ruleClassifyTurnIntent("What did I research earlier about lipids?", ctx);
 assert.equal(researchOnly.intent, "research");
+
+const teach = ruleClassifyTurnIntent("can you explain what is Cardiology", ctx);
+assert.equal(teach.intent, "general");
+assert.ok(teach.confidence >= 0.9);
+const ecg = ruleClassifyTurnIntent("I want to learn ECG what is heart failure and diabetes effects on heart", ctx);
+assert.equal(ecg.intent, "general", "multi-topic teach must not become research");
+assert.ok(isTeachOrExplainRequest("if I don't know any research previously can you explain ECG"));
+
+const notRecall = ruleClassifyTurnIntent("if I don't know any research previously give me answer on cardiology", ctx);
+assert.notEqual(notRecall.intent, "research");
 
 console.log("turn intent tests passed");

@@ -66,7 +66,7 @@ const recalledResearch = await handleOrchestratedTurn({
   chatJson: async () => JSON.stringify({ agents: ["research"] }),
   deps: { loadAvaLearning: async () => ({ topics: {}, cards: [], active_quiz: null }) },
 });
-assert.match(recalledResearch.text, /saved research activity includes blood pressure/i);
+assert.match(recalledResearch.text, /saved research topics: blood pressure/i);
 assert.deepEqual(recalledResearch.citations, []);
 assert.deepEqual(recalledResearch.tools_used, ["orchestrator", "activity-history"]);
 
