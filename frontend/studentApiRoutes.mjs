@@ -66,6 +66,11 @@ import {
   storeAnalyserFile,
   validateAnalyserUpload,
 } from "./analyserService.mjs";
+import {
+  resolveSessionActiveFiles,
+  resolveStudyMaterial,
+  shouldBindToUploadedDocuments,
+} from "./studyMaterial.mjs";
 import { transcribeClip, transcriptionConfigured } from "./voiceTranscribe.mjs";
 import { voiceGatewayTextTurn, voiceOrchestratorEnabled } from "./voiceStack/gateway.mjs";
 import { attachVoiceAssistantWs } from "./voiceStack/gatewayWs.mjs";
@@ -74,6 +79,7 @@ import {
   appendAvaMessage,
   avaHistoryMessages,
   buildAvaContext,
+  getAvaSession,
   deleteAvaSession,
   listAvaSessions,
   normalizeAvaSessionId,
@@ -498,43 +504,63 @@ function parseActiveFiles(raw) {
 }
 
 function lectureContextFor(user, activeFiles = []) {
-  const names = new Set(parseActiveFiles(activeFiles).map((name) => name.toLowerCase()));
-  if (!names.size) return "";
+  const refs = parseActiveFiles(activeFiles);
+  if (!refs.length) return "";
   const store = ensurePlatformChannels(readStore());
-  const notes = Object.values(store.lecture_notes || {}).filter((note) => note.user_id === user.user_id);
-  const matched = notes.filter((note) => names.has(String(note.filename || "").toLowerCase()));
-  const selected = (matched.length ? matched : notes.slice(-3)).slice(-5);
-  const blocks = selected
-    .map((note) => {
-      const excerpt = String(note.excerpt || note.assistant_text || "").trim().slice(0, 6000);
-      if (!excerpt) return null;
-      return `File: ${note.filename}\n${excerpt}`;
-    })
-    .filter(Boolean);
-  if (!blocks.length) return "";
-  return `The student attached lecture material. Answer from these notes when relevant. If the answer is not in the notes, say so briefly and give general study guidance.\n\n${blocks.join("\n\n---\n\n")}`;
+  const material = resolveStudyMaterial(store, user.user_id, refs);
+  if (!material?.extractedText) return "";
+  const blocks = [`File: ${material.title}\n${material.extractedText.slice(0, 6000)}`];
+  return (
+    "The student attached study files for THIS turn. Answer only from the excerpts below. " +
+    "If the answer is not in these excerpts, say you cannot see it in the upload and ask them to re-attach the file — " +
+    "do not answer from unrelated earlier chat topics or general medical knowledge.\n\n" +
+    blocks.join("\n\n---\n\n")
+  );
 }
 
-async function llmReply(message, user, language = "en", activeFiles = [], conversationContext = null) {
+async function llmReply(message, user, language = "en", activeFiles = [], conversationContext = null, options = {}) {
   const { key, base, model } = openaiChatConfig();
+  if (!key) return null;
+  try {
+    return await llmReplyCore(message, user, language, activeFiles, conversationContext, { key, base, model, ...options });
+  } catch (err) {
+    console.error("llm request failed", err.message);
+    return null;
+  }
+}
+
+async function llmReplyCore(message, user, language = "en", activeFiles = [], conversationContext = null, config = null) {
+  const { key, base, model } = config || openaiChatConfig();
   if (!key) return null;
   const lang = String(language || "en").toLowerCase();
   const languageLine =
     lang === "hi"
-      ? "Reply in clear Hindi (Devanagari). Keep medical terms accurate."
+      ? "Reply ONLY in Hindi using Devanagari script for all explanations. Keep standard medical terms accurate (Latin script for terms when taught that way). Do NOT reply in English sentences or Hinglish."
       : lang === "hinglish"
-        ? "Reply in natural Hinglish (Hindi + English mix), warm and clear for medical students."
+        ? "Reply ONLY in natural Hinglish using Latin/Roman script (mix Hindi and English as Indian medical students speak). Do NOT use Devanagari. Do NOT reply in pure English only or pure Hindi only."
         : lang === "el"
           ? "Reply in natural modern Greek. Preserve accurate Greek and international medical terminology."
           : lang === "es"
             ? "Reply in natural Spanish. Match the student's regional vocabulary while keeping medical terminology accurate."
           : lang === "auto"
             ? "Detect the student's language and reply in that same language, matching their vocabulary naturally while keeping medical terminology accurate."
-        : "Reply in clear English.";
-  const docContext = lectureContextFor(user, activeFiles);
+        : "Reply ONLY in clear English. Do NOT use Hindi, Hinglish, or Devanagari words or phrases (no haan, matlab, kya, samjhao, etc.). Medical terms in standard English only.";
+  const turnLanguageGuard =
+    "Use conversation history for facts and follow-ups (e.g. what they asked first, explain that, tell me more). " +
+    "The language of THIS reply must follow the current-turn language rule above, even if earlier turns were in another language. " +
+    "The student's latest message is the question to answer now — never respond as if they already explained a topic when they only asked about it.";
+  const channel = config?.channel === "chat" ? "chat" : "voice";
+  const bindDocuments = shouldBindToUploadedDocuments(message, activeFiles);
+  const filesForContext = bindDocuments ? activeFiles : [];
+  const attachedDocGuard = bindDocuments
+    ? "This question is about the student's uploaded file(s). Use ONLY the excerpts below for facts — do not pull unrelated topics from earlier chat turns."
+    : activeFiles?.length
+      ? "The student has uploads in this session, but this question is general medical study — answer from standard curriculum knowledge. Do not restrict yourself to upload excerpts unless they explicitly asked about their file."
+      : "";
+  const docContext = lectureContextFor(user, filesForContext);
   const system = docContext
-    ? `${avaSystemPrompt(user)}\n\n${languageLine}\n\n${docContext}`
-    : `${avaSystemPrompt(user)}\n\n${languageLine}`;
+    ? `${avaSystemPrompt(user, { channel })}\n\n${languageLine}\n\n${turnLanguageGuard}\n\n${attachedDocGuard}\n\n${docContext}`
+    : `${avaSystemPrompt(user, { channel })}\n\n${languageLine}\n\n${turnLanguageGuard}${attachedDocGuard ? `\n\n${attachedDocGuard}` : ""}`;
   const memoryContext = (conversationContext?.memories || [])
     .map((row) => `- ${row.kind}/${row.subject}: ${row.content?.value || ""}`)
     .join("\n");
@@ -546,6 +572,14 @@ async function llmReply(message, user, language = "en", activeFiles = [], conver
     .join("\n");
   const contextualSystem = activityContext ? `${finalSystem}\n\nRecent study activity for personalization only:\n${activityContext}` : finalSystem;
 
+  const history = avaHistoryMessages(conversationContext);
+  if (process.env.AVA_LOG_PROMPTS === "1") {
+    console.info("[ava-llm] prompt", {
+      language: lang,
+      historyCount: history.length,
+      messagePreview: String(message).slice(0, 120),
+    });
+  }
   const response = await fetch(`${base}/chat/completions`, {
     method: "POST",
     headers: {
@@ -554,21 +588,47 @@ async function llmReply(message, user, language = "en", activeFiles = [], conver
     },
     body: JSON.stringify({
       model,
-      temperature: 0.45,
+      temperature: 0.4,
+      max_tokens: channel === "chat" ? 1100 : 520,
       messages: [
         { role: "system", content: contextualSystem },
-        ...avaHistoryMessages(conversationContext),
+        ...history,
         { role: "user", content: message },
       ],
     }),
   });
   if (!response.ok) {
     const detail = await response.text();
-    throw new Error(detail.slice(0, 300) || `LLM HTTP ${response.status}`);
+    console.error("llm http error", response.status, detail.slice(0, 200));
+    return null;
   }
   const data = await response.json();
   const text = data?.choices?.[0]?.message?.content?.trim();
   return text || null;
+}
+
+const AVA_AI_UNAVAILABLE_TEXT =
+  "I can’t reach the study AI right now. Your message is saved in this chat — try again in a moment. For urgent clinical concerns, contact a licensed clinician.";
+
+function avaAiUnavailableReply(metadata = {}) {
+  return avaReply(AVA_AI_UNAVAILABLE_TEXT, ["ava-unavailable"], { ai_available: false, ...metadata });
+}
+
+function isBuiltinAvaIntent(message) {
+  const text = String(message || "").trim();
+  const folded = text.toLowerCase();
+  if (!text) return true;
+  if (/^(hi|hello|hey|namaste|good (morning|afternoon|evening))\b/.test(folded)) return true;
+  if (/\b(who am i|my profile|my year|my interests)\b/.test(folded)) return true;
+  if (/\b(help|what can you do)\b/.test(folded)) return true;
+  return false;
+}
+
+function resolveAvaAssistantReply(message, user, sessionId) {
+  if (isBuiltinAvaIntent(message)) {
+    return { ...localAssistantReply(message, user), session_id: sessionId, ai_available: openaiConfigured() };
+  }
+  return avaAiUnavailableReply({ session_id: sessionId });
 }
 
 function parseJsonObject(text) {
@@ -833,13 +893,16 @@ function localAssistantReply(message, user) {
       ["help"],
     );
   }
-  return avaReply(
-    sweetenLocalText(
-      `Here’s a gentle study take on “${text.slice(0, 160)}”: try definition → mechanism → clinical clue → one exam pearl. ` +
-        `Want a deeper answer? Add an OPENAI_API_KEY on Render, or upload a lecture PDF and ask about that file — I'll walk through it with you.`,
-    ),
-    ["study"],
-  );
+  if (!openaiConfigured()) {
+    return avaReply(
+      sweetenLocalText(
+        "I’m in offline mode, so I can’t generate a full medical explanation for that yet. Ask “help” for what I can do, or upload a lecture PDF and quiz from your notes. Try again shortly for a full AI answer.",
+      ),
+      ["ava-offline"],
+      { ai_available: false },
+    );
+  }
+  return avaAiUnavailableReply();
 }
 
 function slugify(name) {
@@ -1088,7 +1151,15 @@ async function applyStudyNotePin(req, res, pinned) {
   return res.json({ ...(snapshot || message), saved: true });
 }
 
-async function orchestratedVoiceTurn(utterance, user, language, activeFiles, store, conversationContext = null) {
+async function orchestratedVoiceTurn(
+  utterance,
+  user,
+  language,
+  activeFiles,
+  store,
+  conversationContext = null,
+  { channel = "voice" } = {},
+) {
   const activityKeys = workspaceActivityDayKeys(store, user.user_id);
   const streakDays = streakFromDayKeys(activityKeys);
   return voiceGatewayTextTurn({
@@ -1098,6 +1169,7 @@ async function orchestratedVoiceTurn(utterance, user, language, activeFiles, sto
     language,
     activeFiles,
     conversationContext,
+    channel,
     chatJson: openaiChatCompletion,
     deps: {
       llmReply,
@@ -1186,13 +1258,18 @@ export function attachVoiceOrchestratorWs(httpServer) {
     onTextTurn: async (user, { text, language, activeFiles, sessionId, preserveMemory }) => {
       const store = await storeForRequest();
       const sid = normalizeAvaSessionId(sessionId);
-      const userTurn = await appendAvaMessage(user.user_id, sid, "user", text, { channel: "websocket" });
-      const context = await enrichAvaContext(user, text, await buildAvaContext(user.user_id, sid, { preserveMemory }));
+      const baseContext = await buildAvaContext(user.user_id, sid, { preserveMemory });
+      const context = await enrichAvaContext(user, text, baseContext);
+      const resolvedFiles = resolveSessionActiveFiles(parseActiveFiles(activeFiles), context);
+      const userTurn = await appendAvaMessage(user.user_id, sid, "user", text, {
+        channel: "websocket",
+        active_files: resolvedFiles,
+      });
       const result = await avaMemoryCommand(user, text, userTurn?.id)
-        || await orchestratedVoiceTurn(text, user, language, activeFiles, store, context);
+        || await orchestratedVoiceTurn(text, user, language, resolvedFiles, store, context);
       if (!result?.text) throw new Error("Orchestrator returned no text");
       await appendAvaMessage(user.user_id, sid, "assistant", result.text, { channel: "websocket" });
-      await maybeExtractAvaMemory(user, text, activeFiles, userTurn?.id);
+      await maybeExtractAvaMemory(user, text, resolvedFiles, userTurn?.id);
       return result;
     },
   });
@@ -3119,7 +3196,7 @@ export function mountStudentApiRoutes(app) {
     const session = loadEvidenceSession(user, req.params.id);
     if (!session) return res.status(404).json({ detail: "Evidence session not found." });
     if (!transcriptionConfigured()) {
-      return res.status(503).json({ detail: "Voice transcription is not configured. Set OPENAI_API_KEY on Render." });
+      return res.status(503).json({ detail: "Voice transcription is not available right now. Try typing your question or try again later." });
     }
     try {
       const upload = await readMultipartUpload(req);
@@ -3312,9 +3389,31 @@ export function mountStudentApiRoutes(app) {
     const user = requireLocalStudent(req, res);
     if (!user) return;
     try {
-      return res.json({ sessions: await listAvaSessions(user.user_id) });
+      return res.json({
+        memory_enabled: user.ava_memory?.enabled !== false,
+        memory_operational: true,
+        sessions: await listAvaSessions(user.user_id),
+      });
     } catch (err) {
       console.error("assistant sessions load failed", err.message);
+      return res.status(503).json({ detail: "AVA history is temporarily unavailable.", memory_operational: false });
+    }
+  });
+
+  app.get("/api/student/assistant/sessions/:sessionId", async (req, res) => {
+    const user = requireLocalStudent(req, res);
+    if (!user) return;
+    try {
+      const session = await getAvaSession(user.user_id, req.params.sessionId);
+      if (!session) return res.status(404).json({ detail: "AVA session not found." });
+      return res.json({
+        memory_enabled: user.ava_memory?.enabled !== false,
+        memory_operational: true,
+        session,
+        messages: session.messages || [],
+      });
+    } catch (err) {
+      console.error("assistant session load failed", err.message);
       return res.status(503).json({ detail: "AVA history is temporarily unavailable." });
     }
   });
@@ -3335,15 +3434,28 @@ export function mountStudentApiRoutes(app) {
     if (!user) return;
     const message = String(req.body?.message || "");
     const language = String(req.body?.language || "en").toLowerCase();
-    const activeFiles = parseActiveFiles(req.body?.active_files);
     const sessionId = normalizeAvaSessionId(req.body?.session_id);
     const preserveMemory = req.body?.preserve_memory !== false;
+    const conversationContext = await enrichAvaContext(
+      user,
+      message,
+      await buildAvaContext(user.user_id, sessionId, { preserveMemory }),
+    );
+    const activeFiles = resolveSessionActiveFiles(parseActiveFiles(req.body?.active_files), conversationContext);
     if (message.length > 1000) {
       return res.status(400).json({ detail: "Enter a message of up to 1000 characters." });
     }
     try {
+      console.info("[ava-chat] turn", {
+        user: String(user.user_id).slice(0, 12),
+        sessionId,
+        language,
+        orchestrator: voiceOrchestratorEnabled(),
+        llm: openaiConfigured(),
+        messagePreview: message.slice(0, 120),
+        activeFiles,
+      });
       const userTurn = await appendAvaMessage(user.user_id, sessionId, "user", message, { channel: "chat", active_files: activeFiles });
-      const conversationContext = await enrichAvaContext(user, message, await buildAvaContext(user.user_id, sessionId, { preserveMemory }));
       const memoryReply = await avaMemoryCommand(user, message, userTurn?.id);
       if (memoryReply) {
         memoryReply.session_id = sessionId;
@@ -3352,30 +3464,41 @@ export function mountStudentApiRoutes(app) {
       }
       const store = await storeForRequest();
       const orchestrated = voiceOrchestratorEnabled()
-        ? await orchestratedVoiceTurn(message, user, language, activeFiles, store, conversationContext)
+        ? await orchestratedVoiceTurn(message, user, language, activeFiles, store, conversationContext, { channel: "chat" })
         : null;
       if (orchestrated?.text) {
         const reply = avaReply(orchestrated.text, orchestrated.tools_used, {
           citations: orchestrated.citations || [],
           learning: orchestrated.learning || null,
           session_id: sessionId,
+          ai_available: true,
         });
         await appendAvaMessage(user.user_id, sessionId, "assistant", reply.text, { channel: "chat", tools_used: reply.tools_used });
         await maybeExtractAvaMemory(user, message, activeFiles, userTurn?.id);
+        console.info("[ava-chat] reply", {
+          path: "orchestrator",
+          tools: reply.tools_used,
+          preview: String(reply.text).slice(0, 120),
+        });
         return res.json(reply);
       }
-      const llm = await llmReply(message, user, language, activeFiles, conversationContext);
+      const llm = await llmReply(message, user, language, activeFiles, conversationContext, { channel: "chat" });
       const reply = llm
-        ? avaReply(llm, activeFiles.length ? ["llm", "lecture"] : ["llm"], { session_id: sessionId })
-        : { ...localAssistantReply(message, user), session_id: sessionId };
+        ? avaReply(llm, activeFiles.length ? ["llm", "lecture"] : ["llm"], { session_id: sessionId, ai_available: true })
+        : resolveAvaAssistantReply(message, user, sessionId);
       await appendAvaMessage(user.user_id, sessionId, "assistant", reply.text, { channel: "chat", tools_used: reply.tools_used });
       await maybeExtractAvaMemory(user, message, activeFiles, userTurn?.id);
+      console.info("[ava-chat] reply", {
+        path: llm ? "llm" : "fallback",
+        tools: reply.tools_used,
+        preview: String(reply.text).slice(0, 120),
+      });
       return res.json(reply);
     } catch (err) {
       console.error("assistant chat failed", err.message);
-      const reply = { ...localAssistantReply(message, user), session_id: sessionId };
+      const reply = resolveAvaAssistantReply(message, user, sessionId);
       try { await appendAvaMessage(user.user_id, sessionId, "assistant", reply.text, { channel: "chat", fallback: true }); } catch {}
-      return res.status(err.statusCode || 200).json(reply);
+      return res.json(reply);
     }
   });
 
@@ -3385,7 +3508,7 @@ export function mountStudentApiRoutes(app) {
     try {
       if (!transcriptionConfigured()) {
         return res.status(503).json({
-          detail: "Voice transcription is not configured. Set OPENAI_API_KEY on Render.",
+          detail: "Voice transcription is not available right now. Try typing your question or try again later.",
         });
       }
       const type = String(req.headers["content-type"] || "");
@@ -3398,7 +3521,6 @@ export function mountStudentApiRoutes(app) {
         return res.status(400).json({ detail: "Record a short clip, then send it." });
       }
       const language = String(upload.fields.language || "en").trim().toLowerCase() || "en";
-      const activeFiles = parseActiveFiles(upload.fields.active_files);
       const sessionId = normalizeAvaSessionId(upload.fields.session_id);
       const preserveMemory = String(upload.fields.preserve_memory || "true").toLowerCase() !== "false";
       const transcript = await transcribeClip(audio.data, {
@@ -3406,11 +3528,16 @@ export function mountStudentApiRoutes(app) {
         contentType: audio.contentType,
         language,
       });
+      const conversationContext = await enrichAvaContext(
+        user,
+        transcript,
+        await buildAvaContext(user.user_id, sessionId, { preserveMemory }),
+      );
+      const activeFiles = resolveSessionActiveFiles(parseActiveFiles(upload.fields.active_files), conversationContext);
       let reply;
       let userTurn = null;
       try {
         userTurn = await appendAvaMessage(user.user_id, sessionId, "user", transcript, { channel: "voice", active_files: activeFiles });
-        const conversationContext = await enrichAvaContext(user, transcript, await buildAvaContext(user.user_id, sessionId, { preserveMemory }));
         const memoryReply = await avaMemoryCommand(user, transcript, userTurn?.id);
         if (memoryReply) {
           reply = memoryReply;
@@ -3423,17 +3550,18 @@ export function mountStudentApiRoutes(app) {
             reply = avaReply(orchestrated.text, orchestrated.tools_used, {
               citations: orchestrated.citations || [],
               learning: orchestrated.learning || null,
+              ai_available: true,
             });
           } else {
             const llm = await llmReply(transcript, user, language, activeFiles, conversationContext);
             reply = llm
-              ? avaReply(llm, activeFiles.length ? ["voice", "llm", "lecture"] : ["voice", "llm"])
-              : localAssistantReply(transcript, user);
+              ? avaReply(llm, activeFiles.length ? ["voice", "llm", "lecture"] : ["voice", "llm"], { ai_available: true })
+              : resolveAvaAssistantReply(transcript, user, sessionId);
           }
         }
       } catch (err) {
         console.error("assistant voice chat failed", err.message);
-        reply = localAssistantReply(transcript, user);
+        reply = resolveAvaAssistantReply(transcript, user, sessionId);
       }
       reply.tools_used = Array.from(new Set([...(reply.tools_used || []), "voice", "whisper", ...(activeFiles.length ? ["lecture"] : [])]));
       reply.transcript = transcript;
@@ -3444,7 +3572,7 @@ export function mountStudentApiRoutes(app) {
     } catch (err) {
       console.error("assistant voice failed", err.message);
       return res.status(err.statusCode || 502).json({
-        detail: err.message || "Voice transcription failed.",
+        detail: "Voice could not be processed right now. Try typing your question or try again in a moment.",
       });
     }
   });

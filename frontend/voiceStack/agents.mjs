@@ -1,39 +1,9 @@
 /** Specialist agents — each returns plain text (composer turns it into spoken script). */
 
+import { DOCUMENT_UNAVAILABLE } from "../documentGrounding.mjs";
 import { normalizeResearchQuery } from "../medicalSearch.mjs";
 import { drugFactsViaMcp, mcpToolsEnabled } from "../mcp/mcpClient.mjs";
-
-function pickStudyMaterial(store, userId, activeFiles = []) {
-  const names = new Set(
-    (Array.isArray(activeFiles) ? activeFiles : [])
-      .map((name) => String(name || "").trim().toLowerCase())
-      .filter(Boolean),
-  );
-  const docs = Object.values(store.documents || {}).filter(
-    (row) => row.user_id === userId && String(row.extracted_text || "").trim(),
-  );
-  const notes = Object.values(store.lecture_notes || {}).filter((row) => row.user_id === userId);
-
-  const pickDoc = () => {
-    if (names.size) {
-      const match = docs.find((row) => names.has(String(row.filename || row.title || "").toLowerCase()));
-      if (match) return { kind: match.kind || "pdf", title: match.filename || match.title, extractedText: match.extracted_text };
-    }
-    const latest = docs.sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")))[0];
-    if (!latest) return null;
-    return { kind: latest.kind || "pdf", title: latest.filename || latest.title, extractedText: latest.extracted_text };
-  };
-
-  const fromDoc = pickDoc();
-  if (fromDoc) return fromDoc;
-
-  if (names.size) {
-    const note = notes.find((row) => names.has(String(row.filename || "").toLowerCase()));
-    const excerpt = String(note?.excerpt || note?.assistant_text || "").trim();
-    if (excerpt) return { kind: "pdf", title: note.filename, extractedText: excerpt };
-  }
-  return null;
-}
+import { resolveStudyMaterial } from "../studyMaterial.mjs";
 
 export function createVoiceAgents(deps) {
   const { llmReply, buildResearchBrief, groundedAnswer, readStore, ensurePlatformChannels } = deps;
@@ -42,7 +12,14 @@ export function createVoiceAgents(deps) {
 
   return {
     async tutor(utterance, ctx) {
-      const text = await llmReply(utterance, ctx.user, ctx.language, ctx.activeFiles, ctx.conversationContext);
+      const text = await llmReply(
+        utterance,
+        ctx.user,
+        ctx.language,
+        ctx.activeFiles,
+        ctx.conversationContext,
+        { channel: ctx.channel || "voice" },
+      );
       return text || "I could not generate a tutor answer. Try rephrasing your question.";
     },
 
@@ -178,8 +155,10 @@ export function createVoiceAgents(deps) {
     async document(utterance, ctx, plan) {
       if (typeof groundedAnswer !== "function") return null;
       const store = ensurePlatformChannels(readStore());
-      const material = pickStudyMaterial(store, ctx.user.user_id, ctx.activeFiles);
-      if (!material?.extractedText) return null;
+      const material = resolveStudyMaterial(store, ctx.user.user_id, ctx.activeFiles);
+      if (!material?.extractedText) {
+        return { text: DOCUMENT_UNAVAILABLE, materialTitle: ctx.activeFiles?.[0] || "Uploaded study material", groundedMiss: true };
+      }
       try {
         const result = await groundedAnswer({
           kind: material.kind || "pdf",

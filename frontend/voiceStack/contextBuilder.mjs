@@ -1,6 +1,11 @@
 /** Build StudentContext-style brief from the JSON portal store (no Postgres required). */
 
-export function buildVoiceContext(store, user, utterance, { language = "en", activeFiles = [], conversationContext = null, learningState = null } = {}) {
+export function buildVoiceContext(
+  store,
+  user,
+  utterance,
+  { language = "en", activeFiles = [], conversationContext = null, learningState = null, channel = "voice" } = {},
+) {
   const docs = Object.values(store.documents || {}).filter((d) => d.user_id === user.user_id);
   const notes = Object.values(store.lecture_notes || {}).filter((n) => n.user_id === user.user_id);
   const decks = Object.values(store.study_decks || {}).filter((d) => d.user_id === user.user_id);
@@ -21,6 +26,7 @@ export function buildVoiceContext(store, user, utterance, { language = "en", act
     user,
     language,
     activeFiles,
+    channel,
     utterance,
     name: user.full_name,
     course_year: user.course_year,
@@ -69,5 +75,6 @@ export function composerStyle(ctx) {
     language: ctx.language,
     verbosity: ctx.verbosity,
     name: ctx.name,
+    channel: ctx.channel || "voice",
   };
 }

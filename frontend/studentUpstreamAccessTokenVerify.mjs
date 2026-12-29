@@ -33,10 +33,13 @@ export function isUpstreamJwtVerifierConfigured() {
   return readUpstreamJwtVerifierConfig().configured;
 }
 
-export function readUpstreamJwtVerifierConfig() {
-  const secret = String(process.env.UPSTREAM_JWT_SECRET || "").trim();
-  const publicKeyPem = String(process.env.UPSTREAM_JWT_PUBLIC_KEY || "").trim();
-  const issuer = String(process.env.UPSTREAM_JWT_ISSUER || "").trim();
+export function readUpstreamJwtVerifierConfig(env = process.env) {
+  const secret =
+    String(env.UPSTREAM_JWT_SECRET || "").trim() || String(env.SECRET_KEY || "").trim();
+  const publicKeyPem = String(env.UPSTREAM_JWT_PUBLIC_KEY || "").trim();
+  const issuer =
+    String(env.UPSTREAM_JWT_ISSUER || "").trim() ||
+    String(env.API_UPSTREAM || "https://health.dkaitech.com").replace(/\/$/, "");
   const audienceRaw = String(process.env.UPSTREAM_JWT_AUDIENCE || "").trim();
   const audience = audienceRaw
     ? audienceRaw
@@ -109,7 +112,7 @@ export async function verifyUpstreamAccessToken(accessToken, loginEmail) {
   }
 
   const tokenIssuer = String(claims.iss || "").trim();
-  if (!tokenIssuer || tokenIssuer !== config.issuer) {
+  if (tokenIssuer && tokenIssuer !== config.issuer) {
     return { status: "failed", reason: "issuer_mismatch" };
   }
 

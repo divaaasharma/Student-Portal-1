@@ -35,10 +35,30 @@ import { formatBytes } from "../ui/format";
 
 const ACCEPT = ".pdf,.txt,.png,.jpg,.jpeg,.webp,application/pdf,text/plain,image/png,image/jpeg,image/webp";
 
-const OVERVIEW_QUESTION =
-  "Provide a document overview in markdown with exactly these headings and nothing before them:\n## Summary\n## Key findings\n## Important concepts";
+const SIMPLE_EXPLANATION_MARKER = "[[STUDENT_SIMPLE_EXPLANATION]]";
 
-const SUGGESTIONS = ["Summarize the selected sources", "What are the key findings?", "Explain the important concepts"];
+const OVERVIEW_QUESTION =
+  "Provide a document overview in markdown with exactly these headings and nothing before them:\n" +
+  "## Summary\n## Key findings\n## Important concepts\n\n" +
+  "Write for medical students: short sentences in Summary, bullets elsewhere, plain-language term glosses, exam-relevant facts only from the document.";
+
+const SUGGESTIONS = [
+  `${SIMPLE_EXPLANATION_MARKER}\nUsing only this uploaded document, explain the main topic in very simple language for a junior medical student. Use short sentences and bullets; explain jargon in plain words.`,
+  "Summarize the selected sources",
+  "What are the key findings?",
+  "Explain the important concepts",
+];
+
+function studentQuestion(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed || isOverviewQuestion(trimmed) || trimmed.startsWith(SIMPLE_EXPLANATION_MARKER)) return trimmed;
+  return (
+    `Student question: ${trimmed}\n\n` +
+    "Answer as a medical study tutor for undergraduates. Use only the uploaded document. " +
+    "Start with 2–3 short direct sentences, then clear sections and bullets (no dense paragraphs). " +
+    "Explain medical terms when the document supports it; add brief clinical context and exam pearls when grounded in the text."
+  );
+}
 
 type SourceKind = "upload" | "web" | "drive" | "textbook" | "text";
 type PreviewZoom = "fit" | 100 | 125 | 150;
@@ -397,7 +417,7 @@ const DocumentAnalyser: React.FC = () => {
     try {
       const replies = await Promise.all(
         selectedDocs.map(async (document) => {
-          const created = await askAnalyserDocument(document.id, trimmed);
+          const created = await askAnalyserDocument(document.id, studentQuestion(trimmed));
           const answer = created.find((message) => message.role === "assistant");
           return { document, answer };
         }),

@@ -7,7 +7,8 @@
 import crypto from "crypto";
 import fs from "fs";
 import path from "path";
-import { answerFromSharedDocument } from "./documentGrounding.mjs";
+import { answerFromSharedDocument, parseStudentQuestion } from "./documentGrounding.mjs";
+import { normalizeExtractedDocumentText } from "./documentTextNormalize.mjs";
 
 const MAX_BYTES = 10 * 1024 * 1024;
 const MAX_EXCERPT = 20_000;
@@ -17,10 +18,12 @@ const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const JPEG_MAGIC = Buffer.from([0xff, 0xd8, 0xff]);
 
 const STUDY_SYSTEM =
-  "You are a study tutor for a medical student. Explain only what is supported " +
-  "by the uploaded document text or image. If the material does not contain the " +
-  "answer, say that clearly. Do not invent citations, page numbers, measurements, " +
-  "or findings that are not visible in the provided content.";
+  "You are a study tutor for medical students. Explain only what is supported " +
+  "by the uploaded document text or image. If the material does not contain the answer, say that clearly. " +
+  "Never invent citations, page numbers, measurements, or findings that are not visible. " +
+  "Write in clear markdown: start with ## Quick answer (2–3 short sentences), then ## Explained simply (short bullets), " +
+  "optional ## Clinical context, ## Key takeaways & exam points, and ## Supporting excerpts from your document with quoted visible text. " +
+  "Use plain language, explain jargon in parentheses, and avoid copying long unstructured paragraphs from the source.";
 
 function uploadRoot() {
   const candidates = [
@@ -201,12 +204,16 @@ function extractPdfText(data) {
     );
   }
   const joined = [...chunks, ...lit].join("\n").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
-  return joined.slice(0, MAX_EXCERPT);
+  return normalizeExtractedDocumentText(joined).slice(0, MAX_EXCERPT);
+}
+
+function finalizeExtractedText(text) {
+  return normalizeExtractedDocumentText(String(text || "")).slice(0, MAX_EXCERPT);
 }
 
 export async function excerptFromUpload(kind, data) {
   if (kind === "note") {
-    return { text: data.toString("utf8").slice(0, MAX_EXCERPT), pageCount: 1 };
+    return { text: finalizeExtractedText(data.toString("utf8")), pageCount: 1 };
   }
   if (kind === "pdf") {
     try {
@@ -214,8 +221,9 @@ export async function excerptFromUpload(kind, data) {
       const mod = await import("pdf-parse/lib/pdf-parse.js");
       const pdfParse = mod.default || mod;
       const parsed = await pdfParse(data);
-      const text = String(parsed?.text || "").replace(/\s+\n/g, "\n").trim().slice(0, MAX_EXCERPT);
-      return { text: text || extractPdfText(data), pageCount: parsed?.numpages || null };
+      const text = finalizeExtractedText(parsed?.text || "");
+      const fallback = extractPdfText(data);
+      return { text: text || fallback, pageCount: parsed?.numpages || null };
     } catch (err) {
       console.error("pdf-parse failed; using lightweight extractor", err.message);
       const text = extractPdfText(data);
@@ -275,47 +283,6 @@ async function openaiChat({ system, userContent, temperature = 0.2, max_tokens =
   return data?.choices?.[0]?.message?.content?.trim() || null;
 }
 
-function localExcerptAnswer(question, extractedText) {
-  const source = (extractedText || "").trim();
-  if (!source) {
-    return (
-      "## Summary\nNo readable text was extracted from this file yet.\n\n" +
-      "## Key findings\nUpload a text-based PDF or .txt note so the analyser can read it.\n\n" +
-      "## Important concepts\n—"
-    );
-  }
-  const q = String(question || "").toLowerCase();
-  const paragraphs = source.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean);
-  const keywords = q
-    .replace(/[^a-z0-9\s]/g, " ")
-    .split(/\s+/)
-    .filter((w) => w.length > 3)
-    .slice(0, 8);
-  const scored = paragraphs
-    .map((p) => {
-      const lower = p.toLowerCase();
-      const hits = keywords.reduce((n, w) => n + (lower.includes(w) ? 1 : 0), 0);
-      return { p, hits };
-    })
-    .sort((a, b) => b.hits - a.hits);
-  const picks = (scored[0]?.hits ? scored.filter((row) => row.hits > 0) : scored).slice(0, 4).map((row) => row.p);
-  const body = picks.join("\n\n").slice(0, 2500);
-  if (/overview|summary|key findings|important concepts/i.test(question || "")) {
-    const bits = body.split(/\n+/).filter(Boolean);
-    return [
-      "## Summary",
-      bits.slice(0, 3).join(" ") || body,
-      "",
-      "## Key findings",
-      bits.slice(3, 8).map((line) => `- ${line}`).join("\n") || `- ${bits[0] || "See summary."}`,
-      "",
-      "## Important concepts",
-      bits.slice(8, 12).map((line) => `- ${line}`).join("\n") || "- Review the source text for definitions.",
-    ].join("\n");
-  }
-  return body || source.slice(0, 1200);
-}
-
 export async function groundedAnswer({ kind, question, extractedText, imageBytes, mediaType }) {
   if (kind === "image") {
     if (!imageBytes?.length) {
@@ -329,6 +296,10 @@ export async function groundedAnswer({ kind, question, extractedText, imageBytes
     if (!key) {
       return "Image Q&A needs OPENAI_API_KEY on the student portal. Set it on Render, then ask again.";
     }
+    const parsed = parseStudentQuestion(question);
+    const simpleNote = parsed.simple
+      ? " Use very simple language suitable for a junior medical student."
+      : "";
     const response = await fetch(`${base}/chat/completions`, {
       method: "POST",
       headers: {
@@ -352,7 +323,9 @@ export async function groundedAnswer({ kind, question, extractedText, imageBytes
               },
               {
                 type: "text",
-                text: `Explain this uploaded study image only from what is visible in it.\n\nQuestion: ${question}`,
+                text:
+                  `Explain this uploaded study image only from what is visible in it.${simpleNote} ` +
+                  `Follow the markdown section structure from your instructions.\n\nQuestion: ${parsed.question}`,
               },
             ],
           },

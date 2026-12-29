@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
+import { normalizeExtractedDocumentText } from "./documentTextNormalize.mjs";
 import {
   chunkDocumentText,
+  formatStudentAnswer,
+  parseStudentQuestion,
   quoteInSource,
   retrieveChunks,
   verifyClaims,
+  isDocumentOverviewQuestion,
 } from "./documentGrounding.mjs";
 
 const doc = `
@@ -38,5 +42,44 @@ const verified = verifyClaims(
 );
 assert.equal(verified.length, 1);
 assert.ok(quoteInSource(verified[0].quote, hits[0].text));
+
+const broken = normalizeExtractedDocumentText(
+  "Percutaneous coron-\n ary interven-\n tional care is eff ective.\n\nFollow-up matters.",
+);
+assert.ok(broken.includes("coronary"));
+assert.ok(broken.includes("interventional"));
+assert.ok(broken.includes("effective"));
+const { hits: brokenHits } = retrieveChunks("interventional effective", broken);
+assert.ok(brokenHits.length > 0);
+assert.ok(quoteInSource("interventional", brokenHits[0].text));
+
+const richClaims = verifyClaims(
+  [
+    {
+      text: "Heart failure means the heart cannot pump well enough for the body's needs.",
+      source_index: 1,
+      quote: "Heart failure (HF) is a clinical syndrome of reduced cardiac output.",
+      term: "Heart failure",
+      plain: "The heart pump is too weak to meet the body's blood flow needs.",
+      clinical: "Patients may have breathlessness and fluid retention when output is low.",
+      exam: "HF is a syndrome of reduced cardiac output — not a single disease name only.",
+    },
+  ],
+  hits,
+);
+const formatted = formatStudentAnswer(richClaims, hits, { simple: false, overview: false });
+assert.ok(formatted.includes("## Quick answer"));
+assert.ok(formatted.includes("## Explained simply"));
+assert.ok(formatted.includes("## Supporting excerpts"));
+assert.ok(formatted.includes("Heart failure"));
+
+const parsed = parseStudentQuestion("[[STUDENT_SIMPLE_EXPLANATION]]\nWhat is HF?");
+assert.equal(parsed.simple, true);
+assert.ok(parsed.question.includes("What is HF"));
+
+assert.equal(isDocumentOverviewQuestion("Give me a brief description of the report"), true);
+const overviewHits = retrieveChunks("brief description of this pathology report", doc, { overview: true });
+assert.equal(overviewHits.abstain, false);
+assert.ok(overviewHits.hits.length >= 1);
 
 console.log("documentGrounding.test.mjs: ok");

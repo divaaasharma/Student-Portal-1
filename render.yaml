@@ -24,6 +24,13 @@ services:
       - key: API_UPSTREAM
         # Non-student platform routes (optional). Student APIs are local.
         value: https://health.dkaitech.com
+      # Same secret as DKAI Health platform — enables verified JWT identity when upstream login returns only a bearer token.
+      - key: SECRET_KEY
+        sync: false
+      # Turnstile WebView host (defaults to API_UPSTREAM). Use the portal URL only
+      # after dkai-student-portal.onrender.com is allowed on the Turnstile widget.
+      # - key: TURNSTILE_CHALLENGE_ORIGIN
+      #   value: https://dkai-student-portal.onrender.com
       # Leave empty so the browser calls same-origin /auth and /api.
       - key: REACT_APP_API_URL
         value: ""

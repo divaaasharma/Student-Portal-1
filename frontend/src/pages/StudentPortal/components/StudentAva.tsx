@@ -257,10 +257,26 @@ const StudentAva: React.FC = () => {
   }, [storeReady, ownerId]);
 
   useEffect(() => {
-    uploadedNames.current = turns
-      .filter((turn) => turn.role === "user" && turn.content.startsWith("Uploaded "))
-      .map((turn) => turn.content.slice("Uploaded ".length).trim())
-      .filter(Boolean);
+    const names: string[] = [];
+    const seen = new Set<string>();
+    const add = (raw: string) => {
+      const name = raw.trim();
+      const key = name.toLowerCase();
+      if (!name || seen.has(key)) return;
+      seen.add(key);
+      names.push(name);
+    };
+    for (const turn of turns) {
+      if (turn.role !== "user") continue;
+      const content = turn.content.trim();
+      if (content.startsWith("Uploaded ")) add(content.slice("Uploaded ".length));
+      const paren = content.match(/\(Uploaded ([^)]+)\)/gi) || [];
+      for (const chunk of paren) {
+        const inner = /\(Uploaded ([^)]+)\)/i.exec(chunk);
+        if (inner?.[1]) add(inner[1]);
+      }
+    }
+    uploadedNames.current = names.slice(-8);
   }, [turns]);
 
   useEffect(() => {
@@ -385,7 +401,7 @@ const StudentAva: React.FC = () => {
     try {
       if (file && !token) {
         setUploading(true);
-        push("user", text ? `${text}\n(Uploaded ${file.name})` : `Uploaded ${file.name}`);
+        push("user", text ? `Uploaded ${file.name}\n${text}` : `Uploaded ${file.name}`);
         const note = await uploadLectureNotes(file);
         uploadedNames.current = [...uploadedNames.current, note.filename || file.name].slice(-8);
         const sheet = note.assistant_text?.trim() || lectureSheet(note);
@@ -433,7 +449,7 @@ const StudentAva: React.FC = () => {
       const spoken = reply.transcript?.trim() || "";
       push(
         "user",
-        [spoken, file ? `(Uploaded ${file.name})` : ""].filter(Boolean).join("\n") ||
+        [file ? `Uploaded ${file.name}` : "", spoken].filter(Boolean).join("\n") ||
           (file ? `Uploaded ${file.name}` : "Voice message"),
       );
       const assistantText = sheet ? `${sheet}\n\n${citedReply(reply)}` : citedReply(reply);

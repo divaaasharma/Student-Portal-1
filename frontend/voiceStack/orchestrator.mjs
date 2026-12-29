@@ -2,7 +2,10 @@ import { buildVoiceContext, composerStyle, routerBrief } from "./contextBuilder.
 import { routeVoiceTurn } from "./router.mjs";
 import { createVoiceAgents, runAgentsParallel } from "./agents.mjs";
 import { verifyAgentOutputs } from "./verifier.mjs";
-import { composeSpokenScript } from "./composer.mjs";
+import { composeChatScript, composeSpokenScript } from "./composer.mjs";
+import { isNewStudyQuestion, isQuizControlCommand } from "./questionDetection.mjs";
+import { DOCUMENT_UNAVAILABLE } from "../documentGrounding.mjs";
+import { shouldBindToUploadedDocuments } from "../studyMaterial.mjs";
 
 export function voiceOrchestratorEnabled() {
   const flag = (process.env.STUDENT_VOICE_ORCHESTRATOR ?? "true").trim().toLowerCase();
@@ -68,11 +71,19 @@ export async function handleOrchestratedTurn({
   conversationContext,
   chatJson,
   deps,
+  channel: channelIn = "voice",
 }) {
   const learning = typeof deps.loadAvaLearning === "function"
     ? await deps.loadAvaLearning(user.user_id)
     : legacyLearningState(store, user.user_id);
-  const ctx = buildVoiceContext(store, user, utterance, { language, activeFiles, conversationContext, learningState: learning });
+  const channel = channelIn === "chat" ? "chat" : "voice";
+  const ctx = buildVoiceContext(store, user, utterance, {
+    language,
+    activeFiles,
+    conversationContext,
+    learningState: learning,
+    channel,
+  });
   if (isResearchHistoryRecall(utterance)) {
     return {
       text: researchHistoryReply(ctx),
@@ -97,33 +108,68 @@ export async function handleOrchestratedTurn({
       learning: { weak_topics: [] },
     };
   }
-  const looksLikeCommand = /\b(quiz|test me|revise|flashcard|briefing|explain|what|why|how|stop|cancel)\b/i.test(utterance);
-  if (learning.active_quiz && !looksLikeCommand) {
-    const active = learning.active_quiz;
-    const raw = await deps.llmReply(
-      `Judge this medical-student answer. Question: ${active.question}\nStudent answer: ${utterance}\nReturn JSON only: {"correct":boolean,"feedback":"one short teaching sentence"}.`,
-      user, language, [],
-    );
-    const result = parseEvaluation(raw);
-    updateMastery(learning, active.topic, result.correct);
+  if (learning.active_quiz && (isNewStudyQuestion(utterance) || isQuizControlCommand(utterance))) {
+    console.info("[ava-orchestrator] clearing stale active_quiz for new question or quiz command", {
+      preview: String(utterance).slice(0, 80),
+    });
     learning.active_quiz = null;
     if (typeof deps.saveAvaLearning === "function") await deps.saveAvaLearning(user.user_id, learning);
     else deps.writeStore?.(store);
-    return {
-      text: `${result.correct ? "Correct." : "Not quite."} ${result.feedback} Say “quiz me” for the next question.`,
-      citations: [],
-      tools_used: ["orchestrator", "quiz", "mastery", "spaced-repetition", "verifier"],
-      metrics: { claims_checked: 1, abstain: false },
-      agents: [],
-      learning: { weak_topics: Object.entries(learning.topics).sort((a, b) => a[1].mastery - b[1].mastery).slice(0, 3).map(([topic]) => topic) },
-    };
+  } else if (learning.active_quiz) {
+    const active = learning.active_quiz;
+    console.info("[ava-orchestrator] quiz answer grading", {
+      questionPreview: String(active.question || "").slice(0, 80),
+      answerPreview: String(utterance).slice(0, 80),
+    });
+    const raw = await deps.llmReply(
+      `You are grading a medical student's answer to YOUR quiz question only.\nQuiz question: ${active.question}\nStudent message: ${utterance}\nIf the student is asking a NEW question instead of answering, return {"correct":false,"feedback":"NEW_QUESTION"}.\nOtherwise return JSON only: {"correct":boolean,"feedback":"one short teaching sentence (no generic praise unrelated to the topic)"}.`,
+      user,
+      language,
+      [],
+    );
+    const result = parseEvaluation(raw);
+    if (/new_question/i.test(result.feedback)) {
+      learning.active_quiz = null;
+      if (typeof deps.saveAvaLearning === "function") await deps.saveAvaLearning(user.user_id, learning);
+      else deps.writeStore?.(store);
+    } else {
+      updateMastery(learning, active.topic, result.correct);
+      learning.active_quiz = null;
+      if (typeof deps.saveAvaLearning === "function") await deps.saveAvaLearning(user.user_id, learning);
+      else deps.writeStore?.(store);
+      return {
+        text: `${result.correct ? "Correct." : "Not quite."} ${result.feedback} Say “quiz me” for the next question.`,
+        citations: [],
+        tools_used: ["orchestrator", "quiz", "mastery", "spaced-repetition", "verifier", "llm"],
+        metrics: { claims_checked: 1, abstain: false },
+        agents: [],
+        learning: { weak_topics: Object.entries(learning.topics).sort((a, b) => a[1].mastery - b[1].mastery).slice(0, 3).map(([topic]) => topic) },
+      };
+    }
   }
   const plan = await routeVoiceTurn(utterance, routerBrief(ctx), chatJson);
   ctx.streak_days = deps.streakDays ?? 0;
 
   const agentRegistry = createVoiceAgents(deps);
   let outputs = await runAgentsParallel(plan, ctx, plan.agents, agentRegistry);
-  const documentOutput = outputs.find((row) => row.agent === "document");
+  let documentOutput = outputs.find((row) => row.agent === "document");
+  const docBoundTurn =
+    shouldBindToUploadedDocuments(utterance, ctx.activeFiles) && plan.agents.includes("document");
+  if (docBoundTurn) {
+    if (documentOutput?.text) {
+      outputs = outputs.filter((row) => row.agent === "document");
+      documentOutput = outputs[0];
+    } else {
+      return {
+        text: DOCUMENT_UNAVAILABLE,
+        citations: [],
+        tools_used: ["orchestrator", "document"],
+        metrics: { claims_checked: 0, abstain: true },
+        agents: [],
+        learning: { weak_topics: [] },
+      };
+    }
+  }
   const mcpOutputs = outputs.filter((row) => row.mcpUsed);
 
   let sourceMatches = [...outputs.map((row) => row.text).join("\n").matchAll(/\[(\d+)\]\s+([^:\n]+):\s+(https?:\/\/\S+)/g)];
@@ -157,12 +203,20 @@ export async function handleOrchestratedTurn({
   outputs = outputs.map((row) => ({ ...row, text: row.text.replace(/\n\nSources:\n[\s\S]*$/i, "").trim() }));
 
   const { verified, metrics } = verifyAgentOutputs(outputs, plan);
-  const spoken = composeSpokenScript(verified, composerStyle(ctx));
-  if (plan.agents.includes("quiz") && verified[0]?.text) {
+  const style = composerStyle(ctx);
+  const spoken =
+    channel === "chat"
+      ? composeChatScript(verified, style)
+      : composeSpokenScript(verified, style);
+  const userAskedQuiz = /\b(quiz|test me|mcq)\b/i.test(utterance);
+  if (plan.agents.includes("quiz") && userAskedQuiz && verified[0]?.text) {
     learning.active_quiz = { topic: plan.topic || ctx.weak_topics?.[0] || "general medicine", question: verified[0].text, asked_at: new Date().toISOString() };
     if (typeof deps.saveAvaLearning === "function") await deps.saveAvaLearning(user.user_id, learning);
     else deps.writeStore?.(store);
   }
+
+  const llmAgents = new Set(["tutor", "drug", "case", "revision", "quiz"]);
+  const usedLlm = verified.some((row) => llmAgents.has(row.agent));
 
   return {
     text: spoken,
@@ -171,6 +225,7 @@ export async function handleOrchestratedTurn({
       "orchestrator",
       "router",
       ...verified.map((v) => v.agent),
+      ...(usedLlm ? ["llm"] : []),
       ...(mcpOutputs.length ? ["mcp"] : []),
       ...(mcpOutputs.some((row) => row.agent === "research") ? ["pubmed"] : []),
       ...(mcpOutputs.some((row) => row.agent === "drug") ? ["openfda", "rxnorm"] : []),

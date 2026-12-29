@@ -14,6 +14,7 @@ const {
   avaHistoryMessages,
   buildAvaContext,
   deleteAvaSession,
+  getAvaSession,
   listAvaSessions,
 } = await import("./avaMemory.mjs");
 
@@ -36,13 +37,28 @@ const promptHistory = avaHistoryMessages(context, { excludeLatestUser: false });
 assert.equal(promptHistory[0].role, "system");
 assert.match(promptHistory[0].content, /Earlier conversation summary/);
 
+await appendAvaMessage(studentId, sessionId, "user", "latest question before assistant reply");
+const withPendingUser = await buildAvaContext(studentId, sessionId);
+const lastTurn = withPendingUser.recentTurns.at(-1);
+assert.equal(lastTurn?.role, "user");
+const forLlm = avaHistoryMessages(withPendingUser);
+assert.ok(
+  !forLlm.some((row) => row.role === "user" && row.content === lastTurn.content),
+  "latest user turn must not duplicate in LLM history",
+);
+
 const disabled = await buildAvaContext(studentId, sessionId, { preserveMemory: false });
 assert.equal(disabled.recentTurns.length, 0);
-assert.equal((readStore().ava_messages[sessionId] || []).length, 16, "disabling recall must not delete messages");
+const messageCount = (readStore().ava_messages[sessionId] || []).length;
+assert.equal(messageCount, 17, "disabling recall must not delete messages");
 
 const sessions = await listAvaSessions(studentId);
 assert.equal(sessions.length, 1);
-assert.equal(sessions[0].messages.length, 16);
+assert.equal(sessions[0].messages.length, 17);
+
+const loaded = await getAvaSession(studentId, sessionId);
+assert.equal(loaded.messages.length, 17);
+assert.equal(await getAvaSession("student-two", sessionId), null);
 
 await assert.rejects(
   () => buildAvaContext("student-two", sessionId),

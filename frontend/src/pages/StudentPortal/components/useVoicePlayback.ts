@@ -11,6 +11,9 @@ export type VoicePlaybackState = {
 
 const IDLE: VoicePlaybackState = { activeSource: null, activeMessageId: null, playbackStatus: "idle" };
 
+/** Slightly slower than 1× so Ava sounds calmer and easier to follow (override in DevTools if needed). */
+const AVA_PLAYBACK_RATE = 0.9;
+
 /** Soften on-screen markdown so browser speech sounds calmer and less robotic. */
 function prepareSpokenText(text: string): string {
   return String(text || "")
@@ -63,6 +66,7 @@ export function useVoicePlayback(
   const ensureAudio = useCallback(() => {
     if (audioRef.current) return audioRef.current;
     const audio = new Audio();
+    audio.playbackRate = AVA_PLAYBACK_RATE;
     audioRef.current = audio;
     audio.onended = () => {
       if (ignoreMediaRef.current) return;
@@ -161,7 +165,7 @@ export function useVoicePlayback(
     utterance.lang = lang === "hi" ? "hi-IN" : lang === "hinglish" ? "en-IN" : lang === "el" ? "el-GR" : lang === "es" ? "es-ES" : "en-US";
     // Calm tutor delivery for browser fallback (less cartoonish than high pitch).
     utterance.pitch = 1.28;
-    utterance.rate = 0.9;
+    utterance.rate = 0.82;
     utterance.volume = 1;
     const voices = window.speechSynthesis.getVoices?.() ?? [];
     const prefer =

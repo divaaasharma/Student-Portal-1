@@ -55,7 +55,7 @@ export const ELEVENLABS_VOICE_SETTINGS = {
   use_speaker_boost: !/^(0|false|no|off)$/i.test(
     String(process.env.ELEVENLABS_SPEAKER_BOOST ?? "true").trim(),
   ),
-  speed: clampSpeed(process.env.ELEVENLABS_SPEED, 0.96),
+  speed: clampSpeed(process.env.ELEVENLABS_SPEED, 0.88),
 };
 
 export function elevenLabsConfigured() {
@@ -81,8 +81,8 @@ export function resolveElevenLabsVoice() {
 export const AVA_TTS_VOICE = (process.env.AVA_TTS_VOICE || "nova").trim() || "nova";
 export const AVA_TTS_MODEL = (process.env.AVA_TTS_MODEL || "tts-1-hd").trim() || "tts-1-hd";
 export const AVA_TTS_SPEED = (() => {
-  const n = Number(process.env.AVA_TTS_SPEED || 0.9);
-  if (!Number.isFinite(n)) return 0.9;
+  const n = Number(process.env.AVA_TTS_SPEED || 0.84);
+  if (!Number.isFinite(n)) return 0.84;
   return Math.min(1.15, Math.max(0.75, n));
 })();
 
@@ -97,12 +97,40 @@ const DEFAULT_TONE = [
   "Never diagnose, prescribe, read ECGs, or interpret clinical scans.",
 ].join(" ");
 
-export function avaTonePrompt() {
+export function avaTonePrompt(channel = "voice") {
   const extra = (process.env.AVA_TONE_PROMPT || "").trim();
-  return extra ? `${DEFAULT_TONE} ${extra}` : DEFAULT_TONE;
+  const chatTone = [
+    `You are ${AVA_VOICE_NAME}: a calm, knowledgeable medical study tutor for students.`,
+    "Be direct and educational — like a helpful senior, not a receptionist who asks what the student wants before teaching.",
+    "Use clear markdown (## sections and bullets) when it helps learning.",
+  ].join(" ");
+  const base = channel === "chat" ? chatTone : DEFAULT_TONE;
+  return extra ? `${base} ${extra}` : base;
 }
 
-export function avaSystemPrompt(user) {
+/** How Ava teaches — shared across chat and voice. */
+export function avaStudyTutorPolicy(channel = "voice") {
+  const shared = [
+    "Answer straightforward medical and healthcare study questions immediately with a complete explanation.",
+    "Do not ask clarifying questions for obvious queries (e.g. \"What is cardiology?\", \"Explain ECG\", \"What is heart failure?\"). Infer the student wants a solid overview and teach it.",
+    "Never use meta-prompts such as \"Are you looking for a definition or specific information?\", \"What specific information are you looking for?\", or \"Would you like X or Y?\" — choose the most useful interpretation and answer.",
+    "Ask at most one short follow-up only when the message is empty, non-medical off-topic, or unsafe for a study bot (e.g. personal emergency) — not when a reasonable medical answer exists.",
+    "Use conversation history for pronouns and follow-ups (\"explain that more\", \"what about treatment?\") without making the student repeat the topic.",
+    "Stick to medicine, nursing, dentistry, pharmacy, and healthcare science; politely decline unrelated topics.",
+    "Do not invent citations, guidelines, or patient-specific advice. Never fabricate paper titles or URLs.",
+  ];
+  if (channel === "chat") {
+    shared.push(
+      "For \"what is [specialty/topic]?\" questions: define it, what it covers, relevant anatomy/systems, common conditions, and 2–4 concrete examples students recognize.",
+      "Prefer ## Quick answer, then ## Key points (bullets), optional ## Clinical examples. Aim for ~120–350 words when the topic warrants depth.",
+    );
+  } else {
+    shared.push("For voice: keep answers under ~120 words but still complete — short paragraphs, no bullet lists unless very short.");
+  }
+  return shared.join(" ");
+}
+
+export function avaSystemPrompt(user, { channel = "voice" } = {}) {
   const override = (process.env.AVA_SYSTEM_PROMPT || "").trim();
   if (override) {
     return override
@@ -114,9 +142,11 @@ export function avaSystemPrompt(user) {
   }
 
   const parts = [
-    `You are ${AVA_VOICE_NAME}, the DKAI Student Portal voice assistant.`,
-    avaTonePrompt(),
-    "Keep most answers under 90 words so they sound natural when spoken aloud.",
+    `You are ${AVA_VOICE_NAME}, the DKAI Student Portal AI study assistant.`,
+    avaTonePrompt(channel),
+    avaStudyTutorPolicy(channel),
+    "When the student asks a factual or conceptual question (what/why/how, or Hindi/Hinglish equivalents), answer it directly with accurate study-level medicine. Do not assume they already answered you.",
+    "Do not reply with generic praise (for example \"great overview\" or \"clear explanation\") unless they just submitted an answer to a quiz question you asked.",
     "Lead with the helpful point, then one gentle study tip when useful.",
     "If the student only greets you, greet them softly by first name and offer one inviting next step.",
     `Student: ${user.full_name} at ${user.institution} (${user.course_year}).`,
