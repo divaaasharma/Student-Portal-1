@@ -1,6 +1,6 @@
 /** Specialist agents — each returns plain text (composer turns it into spoken script). */
 
-import { resolveResearchQuery } from "../medicalSearch.mjs";
+import { briefToSpokenSummary, resolveResearchQuery, topPublicCitations } from "../medicalSearch.mjs";
 import { drugFactsViaMcp, mcpToolsEnabled } from "../mcp/mcpClient.mjs";
 import { resolveStudyMaterial } from "../studyMaterial.mjs";
 
@@ -18,7 +18,9 @@ export function createVoiceAgents(deps) {
   return {
     async tutor(utterance, ctx) {
       const prompt =
-        `${utterance}\n\nGive a direct study answer for a medical student. Do not reply with only a clarifying question; teach the topic briefly with accurate points.`;
+        `${utterance}\n\nAct as a study coach. Start with a broad, accurate map of the topic (definition, clinical relevance, 2–3 sub-areas). ` +
+        `Then add one sentence asking whether they want to go deeper—and offer specific follow-ups (mechanism, presentation, work-up, treatment, or exam focus). ` +
+        `Never reply with only a question. Do not list PMIDs, numbered references, or source URLs — the app shows top source links separately.`;
       const text = await llmReply(prompt, ctx.user, ctx.language, ctx.activeFiles, ctx.conversationContext);
       return text || "I could not generate a tutor answer. Try rephrasing your question.";
     },
@@ -31,7 +33,8 @@ export function createVoiceAgents(deps) {
       const topic = ctx.gap_topics?.[0] || ctx.weak_topics?.[0] || ctx.topic || utterance;
       return (
         (await llmReply(
-          `Give 3 bullet revision facts a medical student should remember about: ${topic}. Very concise.`,
+          `Give 3 bullet revision facts a medical student should remember about: ${topic}. Very concise. ` +
+            `End by asking if they want a deeper dive on one of those points.`,
           ctx.user,
           ctx.language,
           [],
@@ -68,7 +71,8 @@ export function createVoiceAgents(deps) {
         }
       }
       const text = await llmReply(
-          `${utterance}${toolContext}\n\nAnswer with mechanism, indications, key contraindications, and always say to verify with official formularies — not prescribing advice.`,
+          `${utterance}${toolContext}\n\nAnswer with mechanism, indications, key contraindications, and always say to verify with official formularies — not prescribing advice. ` +
+            `Do not list numbered references or URLs in your reply; top source links are shown separately.`,
           ctx.user,
           ctx.language,
           [],
@@ -86,13 +90,11 @@ export function createVoiceAgents(deps) {
           const result = await buildResearchBrief(query, "synthesis");
           const brief = result?.brief;
           if (brief?.sources?.length) {
-            const citations = brief.sources.slice(0, 5).map((source) => ({
-              title: source.title,
-              url: source.url,
-            }));
-            const papers = brief.sources.slice(0, 5).map((source, index) => formatPubMedLine(source, index + 1));
+            const citations = topPublicCitations(brief.sources);
+            const summary = briefToSpokenSummary(brief);
+            const lead = result.notice || `Summary from ${brief.sources.length} retrieved source${brief.sources.length === 1 ? "" : "s"}.`;
             return {
-              text: `${result.notice || `Retrieved ${papers.length} PubMed record(s).`}\n\n${papers.join("\n\n")}`,
+              text: summary ? `${lead}\n\n${summary}` : lead,
               mcpUsed: result?.retrieval?.pubmedVia === "mcp",
               citations,
               researchUsed: true,
@@ -159,16 +161,6 @@ export function createVoiceAgents(deps) {
       }
     },
   };
-}
-
-function formatPubMedLine(source, index) {
-  const pmid = source.pmid ? `PMID ${source.pmid}` : "";
-  const doi = source.doi ? `DOI ${source.doi}` : "";
-  const journal = source.journal ? source.journal : "";
-  const date = source.published || "";
-  const meta = [journal, date, pmid, doi].filter(Boolean).join(" · ");
-  const abstract = source.content ? `\nAbstract excerpt: ${String(source.content).slice(0, 280)}…` : "";
-  return `${index}. **${source.title}**\n${meta}\n${source.url}${abstract}`;
 }
 
 export async function runAgentsParallel(plan, ctx, agentNames, agentRegistry) {

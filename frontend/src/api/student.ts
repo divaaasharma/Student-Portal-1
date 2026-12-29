@@ -1,4 +1,5 @@
 import apiClient from "./client";
+import { audioUploadFromBlob } from "../utils/microphone";
 import type {
   StudentAnalyserDocument,
   StudentLibraryDocument,
@@ -969,9 +970,8 @@ export async function sendStudentAvaVoice(
   preserveMemory = true,
 ): Promise<StudentAvaReply> {
   const body = new FormData();
-  const kind = (audio.type || "").toLowerCase();
-  const filename = kind.includes("mp4") || kind.includes("m4a") ? "clip.m4a" : kind.includes("ogg") ? "clip.ogg" : "clip.webm";
-  body.append("audio", audio, filename);
+  const { filename, contentType } = audioUploadFromBlob(audio);
+  body.append("audio", new File([audio], filename, { type: contentType }), filename);
   body.append("language", language);
   body.append("active_files", JSON.stringify(activeFiles ?? []));
   if (sessionId) body.append("session_id", sessionId);

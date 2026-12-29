@@ -44,10 +44,9 @@ export function validateWorkflowReply(workflowId, verified, citations = []) {
         },
       ];
     } else if (!hasPubMed) {
-      rows[0].text +=
-        "\n\n_No PubMed records were attached. Only use the paper list above; do not treat this summary as cited literature._";
+      rows[0].text += "\n\n_No PubMed link was attached; treat this as general study notes until you verify in your syllabus._";
     } else {
-      rows[0].text = `**Retrieved from PubMed** (click links in Sources)\n\n${rows[0].text}\n\n_AI summary is separate from the retrieved metadata above._`;
+      rows[0].text = `${rows[0].text}\n\n_Grounded in PubMed; open the top source link below to read the paper._`;
     }
   } else if (workflowId === "explain" || workflowId === "tutor") {
     rows = rows.filter((row) => row.agent === "tutor" || row.agent === "document");

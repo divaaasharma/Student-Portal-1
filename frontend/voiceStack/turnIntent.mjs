@@ -14,6 +14,54 @@ export function recentTurnLines(recentTurns = [], limit = 6) {
   return (recentTurns || []).slice(-limit).map((row) => `${row.role}: ${String(row.content || "").slice(0, 280)}`);
 }
 
+const ROUTING_SKIP_LLM = new Set(["quiz", "quiz_answer", "roadmap", "profile_update", "progress"]);
+
+/** Obvious study questions — answer immediately; do not ask what they mean. */
+export function isStraightforwardStudyQuestion(text, ctx = {}) {
+  const u = String(text || "").trim();
+  if (!u || u.length < 2) return false;
+  if (isResearchHistoryRecall(u)) return false;
+  if (ctx.active_quiz?.phase === "asking") return false;
+  if (/\b(quiz|mcqs?|test\s+me|pub\s*med|research\s+papers?|roadmap|what\s+did\s+i\s+research|my\s+memories)\b/i.test(u)) {
+    return false;
+  }
+  if (isTeachOrExplainRequest(u)) return true;
+  if (/\b(why|how|when|which|what|who)\b/i.test(u) && u.length >= 12) return true;
+  if (/\b(cause|symptom|sign|treat|diagnos|prognosis|pathophys|mechanism|side\s+effect|contraindic|differential|investigation|management)\w*/i.test(u)) {
+    return true;
+  }
+  if (/\b(difference\s+between|compare|versus|vs\.?)\b/i.test(u)) return true;
+  if (/\b(yes|yeah|sure|okay|ok|please)\b/i.test(u) && /\b(deeper|more|mechanism|management|diagnos|exam|that|those|option)\b/i.test(u)) {
+    return true;
+  }
+  if (/\b(go\s+deeper|tell\s+me\s+more|more\s+detail|expand\s+on|continue)\b/i.test(u)) return true;
+  if (u.length <= 56 && /\b(mechanism|pathophys|diagnos|management|exam|ecg|pearls?|pharma)\b/i.test(u)) return true;
+  return false;
+}
+
+export function shouldAnswerImmediately(utterance, ctx = {}) {
+  if (isStraightforwardStudyQuestion(utterance, ctx)) return true;
+  const ruled = ruleClassifyTurnIntent(utterance, ctx);
+  return ruled.intent === "general" && ruled.confidence >= 0.9;
+}
+
+/** Short follow-ups inherit topic from the last assistant turn. */
+export function enrichUtteranceWithRecentContext(utterance, recentTurns = []) {
+  const u = String(utterance || "").trim();
+  if (u.length > 96) return u;
+  const lastAssistant = [...(recentTurns || [])].reverse().find((row) => row.role === "assistant" || row.role === "ava");
+  if (!lastAssistant) return u;
+  const needsContext =
+    u.length < 72
+    && /\b(yes|yeah|sure|ok|that|those|it|this|mechanism|deeper|more|second|first|exam|management|diagnos)\b/i.test(u);
+  if (!needsContext) return u;
+  return (
+    `Continue from your previous reply (use it for context; do not ask what topic they mean).\n\n` +
+    `Your last message:\n${String(lastAssistant.content || "").slice(0, 500)}\n\n` +
+    `Student now:\n${u}`
+  );
+}
+
 /** Direct teaching questions must reach the tutor, not clarify / research-history shortcuts. */
 export function isTeachOrExplainRequest(text) {
   const u = String(text || "").trim();
@@ -105,23 +153,31 @@ export function ruleClassifyTurnIntent(utterance, ctx = {}) {
 }
 
 function llmIntentRoutingEnabled() {
-  return /^(1|true|yes)$/i.test(String(process.env.STUDENT_AVA_INTENT_LLM || ""));
+  const flag = String(process.env.STUDENT_AVA_INTENT_LLM ?? "1").trim().toLowerCase();
+  return flag !== "0" && flag !== "false" && flag !== "no" && flag !== "off";
 }
 
 export async function classifyTurnIntent(utterance, ctx = {}, chatJson = null) {
-  if (isTeachOrExplainRequest(utterance)) {
+  if (isTeachOrExplainRequest(utterance) || isStraightforwardStudyQuestion(utterance, ctx)) {
     return { intent: "general", topic_source: "none", topic: "", confidence: 0.95, clarify_question: "" };
   }
   const ruled = ruleClassifyTurnIntent(utterance, ctx);
-  if (!llmIntentRoutingEnabled() || !chatJson || ruled.intent === "quiz_answer" || ruled.confidence >= 0.85) {
+  if (!llmIntentRoutingEnabled() || !chatJson || ruled.intent === "quiz_answer") {
     return ruled;
   }
   if (/^[A-D]$/i.test(String(utterance || "").trim())) return ruled;
+  if (ROUTING_SKIP_LLM.has(ruled.intent) && ruled.confidence >= 0.85) return ruled;
 
   const system =
-    "Classify the student message. Return JSON only: " +
+    "You route a medical student's latest message. Use recent_turns to infer follow-ups (e.g. " +
+    '"yes mechanism", "tell me more", "that one") without asking them to repeat the topic. ' +
+    "Return JSON only: " +
     '{"intent":"quiz|roadmap|profile_update|progress|research|general","topic_source":"explicit|history|none","topic":"","confidence":0.0}. ' +
-    "Never use clarify. Teaching or explain questions -> general. Quiz without a topic -> quiz with topic_source none.";
+    "Never use clarify and never suggest asking the student what they mean — if ambiguous, intent general (tutor answers). " +
+    "Straightforward medical questions -> general with confidence >= 0.85. " +
+    "Teaching, symptoms, mechanisms, differentials -> general. " +
+    "Quiz without a topic -> quiz, topic_source none. " +
+    "research intent only for PubMed/paper/evidence requests or clear research-history recall, not normal study Q&A.";
 
   try {
     const raw = await chatJson({
@@ -129,13 +185,17 @@ export async function classifyTurnIntent(utterance, ctx = {}, chatJson = null) {
       userContent: JSON.stringify({
         recent_turns: recentTurnLines(ctx.recent_turns || ctx.recentTurns),
         research_topics: researchTopicsFromContext(ctx),
+        active_quiz: ctx.active_quiz?.phase === "asking" ? { topic: ctx.active_quiz.topic, index: ctx.active_quiz.current_index } : null,
         utterance,
       }),
-      temperature: 0.1,
+      temperature: 0.15,
     });
     const parsed = JSON.parse(String(raw || "{}").replace(/^```json\s*|\s*```$/g, ""));
     let intent = INTENTS.has(parsed.intent) && parsed.intent !== "clarify" ? parsed.intent : ruled.intent;
     if (intent === "research" && parsed.topic_source === "history" && !isResearchHistoryRecall(utterance)) {
+      intent = "general";
+    }
+    if (intent === "clarify" || (intent === "general" && Number(parsed.confidence) < 0.35)) {
       intent = "general";
     }
     return {

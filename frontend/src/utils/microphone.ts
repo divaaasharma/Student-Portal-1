@@ -44,6 +44,84 @@ export function pickAudioMimeType(): string {
   return "";
 }
 
+/** Whisper/OpenAI filename + MIME from a recorded blob (extension must match bytes). */
+type SpeechRecognitionCtor = new () => {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((event: { resultIndex: number; results: { length: number; [index: number]: { isFinal: boolean; 0: { transcript: string } } } }) => void) | null;
+  onerror: ((event: { error?: string }) => void) | null;
+  start: () => void;
+  stop: () => void;
+};
+
+/** Browser live captions while the mic is open (Chrome/Safari). Whisper on the server still finalizes text. */
+export function startLiveDictation(
+  language: string,
+  onText: (text: string, isFinal: boolean) => void,
+): { stop: () => void } | null {
+  if (typeof window === "undefined") return null;
+  const win = window as Window & { SpeechRecognition?: SpeechRecognitionCtor; webkitSpeechRecognition?: SpeechRecognitionCtor };
+  const Ctor = win.SpeechRecognition || win.webkitSpeechRecognition;
+  if (!Ctor) return null;
+
+  const lang =
+    language === "hi" || language === "hinglish"
+      ? "hi-IN"
+      : language === "el"
+        ? "el-GR"
+        : language === "es"
+          ? "es-ES"
+          : language === "auto"
+            ? ""
+            : "en-US";
+
+  const recognition = new Ctor();
+  recognition.continuous = true;
+  recognition.interimResults = true;
+  if (lang) recognition.lang = lang;
+
+  recognition.onresult = (event) => {
+    let combined = "";
+    for (let index = event.resultIndex; index < event.results.length; index += 1) {
+      combined += event.results[index][0].transcript;
+    }
+    const last = event.results[event.results.length - 1];
+    onText(combined.trim(), Boolean(last?.isFinal));
+  };
+  recognition.onerror = () => {
+    /* Mic may still be used by MediaRecorder; ignore recognition errors. */
+  };
+
+  try {
+    recognition.start();
+  } catch {
+    return null;
+  }
+
+  return {
+    stop: () => {
+      try {
+        recognition.stop();
+      } catch {
+        /* already stopped */
+      }
+    },
+  };
+}
+
+export function audioUploadFromBlob(blob: Blob): { filename: string; contentType: string } {
+  const kind = (blob.type || "").toLowerCase();
+  if (kind.includes("wav")) return { filename: "clip.wav", contentType: kind || "audio/wav" };
+  if (kind.includes("ogg")) return { filename: "clip.ogg", contentType: kind || "audio/ogg" };
+  if (kind.includes("mpeg") || kind.includes("mp3")) return { filename: "clip.mp3", contentType: kind || "audio/mpeg" };
+  if (kind.includes("mp4") || kind.includes("m4a") || kind.includes("x-m4a")) {
+    return { filename: "clip.m4a", contentType: kind || "audio/mp4" };
+  }
+  if (kind.includes("webm")) return { filename: "clip.webm", contentType: kind || "audio/webm" };
+  return { filename: "clip.webm", contentType: "audio/webm" };
+}
+
 type MicrophoneError = { name?: string; message?: string };
 
 /** True when running inside Cursor’s embedded Chromium (mic/camera are often blocked there). */

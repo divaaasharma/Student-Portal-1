@@ -4,8 +4,15 @@ import { createVoiceAgents, runAgentsParallel } from "./agents.mjs";
 import { verifyAgentOutputs, validateWorkflowReply } from "./verifier.mjs";
 import { composeSpokenScript } from "./composer.mjs";
 import { detectWorkflow, extractQuizTopic, parseQuizAnswer, publicQuizSession } from "./workflow.mjs";
-import { classifyTurnIntent, isTeachOrExplainRequest, researchTopicsFromContext } from "./turnIntent.mjs";
+import {
+  classifyTurnIntent,
+  enrichUtteranceWithRecentContext,
+  isTeachOrExplainRequest,
+  researchTopicsFromContext,
+  shouldAnswerImmediately,
+} from "./turnIntent.mjs";
 import { expandDocumentFollowUp } from "../studyMaterial.mjs";
+import { topPublicCitations } from "../medicalSearch.mjs";
 import {
   formatQuizFeedback,
   formatQuizIntro,
@@ -179,9 +186,17 @@ export async function handleOrchestratedTurn({
 
   const preWorkflow = detectWorkflow(utterance, { activeQuiz: learning.active_quiz });
   const profileQuestion = /\b(?:what are my interests|who am i|what is my profile|my profile)\b/i.test(utterance);
-  if (!profileQuestion && (isTeachOrExplainRequest(utterance) || preWorkflow.id === "explain")) {
+  const tutorCtx = { ...ctx, active_quiz: learning.active_quiz };
+  if (
+    !profileQuestion
+    && preWorkflow.id !== "research"
+    && preWorkflow.id !== "drug"
+    && preWorkflow.id !== "quiz_start"
+    && (shouldAnswerImmediately(utterance, tutorCtx) || preWorkflow.id === "explain")
+  ) {
     const agentRegistry = createVoiceAgents(deps);
-    const text = await agentRegistry.tutor(utterance, ctx);
+    const tutorUtterance = enrichUtteranceWithRecentContext(utterance, ctx.recent_turns);
+    const text = await agentRegistry.tutor(tutorUtterance, ctx);
     return {
       text,
       citations: [],
@@ -359,22 +374,19 @@ export async function handleOrchestratedTurn({
   const documentOutput = outputs.find((row) => row.agent === "document");
   const mcpOutputs = outputs.filter((row) => row.mcpUsed);
 
-  let sourceMatches = [...outputs.map((row) => row.text).join("\n").matchAll(/\[(\d+)\]\s+([^:\n]+):\s+(https?:\/\/\S+)/g)];
-  if (!sourceMatches.length && !documentOutput && plan.agents.some((name) => name === "tutor" || name === "drug")) {
+  let evidenceCitations = [];
+  const outputCitations = outputs.flatMap((row) => row.citations || []);
+  if (!outputCitations.length && !documentOutput && plan.agents.some((name) => name === "tutor" || name === "drug")) {
     try {
       const evidence = await deps.buildResearchBrief(plan.topic || plan.resolved_utterance, "synthesis");
-      const sourceLines = (evidence?.brief?.sources || []).slice(0, 3)
-        .map((source, index) => `[${index + 1}] ${source.title}: ${source.url}`);
-      if (sourceLines.length && outputs[0]) outputs[0].text += `\n\nSources:\n${sourceLines.join("\n")}`;
-      sourceMatches = [...outputs.map((row) => row.text).join("\n").matchAll(/\[(\d+)\]\s+([^:\n]+):\s+(https?:\/\/\S+)/g)];
+      evidenceCitations = topPublicCitations(evidence?.brief?.sources);
     } catch {
-      // The verifier still returns the answer; the UI will clearly show that no source was retrieved.
+      // The verifier still returns the answer; citations stay empty when retrieval fails.
     }
   }
 
-  const outputCitations = outputs.flatMap((row) => row.citations || []);
   const citations = outputCitations.length
-    ? outputCitations.slice(0, 5)
+    ? topPublicCitations(outputCitations)
     : documentOutput
     ? [
         {
@@ -386,8 +398,14 @@ export async function handleOrchestratedTurn({
           url: null,
         },
       ]
-    : sourceMatches.slice(0, 3).map((match) => ({ title: match[2].trim(), url: match[3].trim() }));
-  outputs = outputs.map((row) => ({ ...row, text: row.text.replace(/\n\nSources:\n[\s\S]*$/i, "").trim() }));
+    : evidenceCitations;
+  outputs = outputs.map((row) => ({
+    ...row,
+    text: row.text
+      .replace(/\n\nSources:\n[\s\S]*$/i, "")
+      .replace(/\n\[\d+\]\s+[^\n]+:\s+https?:\/\/\S+/g, "")
+      .trim(),
+  }));
 
   const { verified, metrics } = verifyAgentOutputs(outputs, plan);
   const validated = validateWorkflowReply(workflow.id || plan.intent, verified, citations);

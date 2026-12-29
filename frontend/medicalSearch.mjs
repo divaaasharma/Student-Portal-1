@@ -319,6 +319,59 @@ function publicSource(source) {
   };
 }
 
+export const TOP_CITATION_LINKS = 2;
+
+/** Citations for the client UI — keep the answer body free of paper lists and PMIDs. */
+export function topPublicCitations(sources, limit = TOP_CITATION_LINKS) {
+  const seen = new Set();
+  const out = [];
+  for (const row of sources || []) {
+    const url = String(row?.url || "").trim();
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    out.push({ title: row.title || "Medical source", url });
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+/** Spoken/chat summary from a research brief without enumerating every citation. */
+export function briefToSpokenSummary(brief) {
+  if (!brief) return "";
+  const parts = [];
+  const title = String(brief.title || "").trim();
+  if (title) parts.push(title);
+
+  const syn = brief.body?.synthesis;
+  if (syn) {
+    const blocks = [
+      ["Key points", syn.consensus],
+      ["Debated points", syn.controversies],
+      ["Evidence gaps", syn.gaps],
+    ];
+    for (const [heading, claims] of blocks) {
+      const lines = (claims || []).map((row) => String(row?.text || "").trim()).filter(Boolean);
+      if (lines.length) parts.push(`${heading}:\n${lines.map((line) => `• ${line}`).join("\n")}`);
+    }
+  }
+
+  const protocol = brief.body?.protocol;
+  if (protocol?.sections?.length) {
+    for (const section of protocol.sections) {
+      const text = String(section?.text || "").trim();
+      if (text) parts.push(`${section.heading}: ${text}`);
+    }
+  }
+
+  if (parts.length <= (title ? 1 : 0) && brief.sources?.length) {
+    const top = brief.sources[0];
+    const excerpt = String(top.content || "").replace(/\s+/g, " ").trim().slice(0, 420);
+    parts.push(excerpt ? `${top.title}. ${excerpt}` : String(top.title || "").trim());
+  }
+
+  return parts.filter(Boolean).join("\n\n").trim();
+}
+
 function sourceIndex(sources) {
   const indexed = new Map();
   for (const source of sources) {

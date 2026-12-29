@@ -20,6 +20,7 @@ import {
   microphoneSupportIssue,
   pickAudioMimeType,
   requestMicrophoneStream,
+  startLiveDictation,
 } from "../../../utils/microphone";
 import { CameraCapture } from "./personalChat/ChatCapture";
 import { ChatDialog, ChatMenu } from "./personalChat/ChatControls";
@@ -68,6 +69,10 @@ function errorText(err: unknown): string {
 }
 
 function mediaError(error: unknown): string {
+  const detail = (error as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+  if (typeof detail === "string" && /invalid file format/i.test(detail)) {
+    return "That recording could not be read. Speak for at least 2–3 seconds, then tap stop. If it keeps failing, try Chrome or Safari and allow microphone access.";
+  }
   const name = (error as Error)?.name || "";
   if (
     name === "NotAllowedError" ||
@@ -117,11 +122,14 @@ function lectureSummary(note: LectureNoteSummary): string {
 }
 
 function citedReply(reply: StudentAvaReply): string {
-  const sources = (reply.citations || []).filter((source) => source.title);
-  if (!sources.length) return reply.text;
-  return `${reply.text}\n\nSources\n${sources.map((source, index) =>
-    `[${index + 1}] ${source.title}${source.url ? ` — ${source.url}` : ""}`,
-  ).join("\n")}`;
+  const links = (reply.citations || [])
+    .filter((source) => source.url)
+    .slice(0, 2)
+    .map((source) => String(source.url).trim())
+    .filter(Boolean);
+  if (!links.length) return reply.text;
+  const label = links.length === 1 ? "Top source" : "Top sources";
+  return `${reply.text}\n\n${label}: ${links.join(" · ")}`;
 }
 
 const StudentAva: React.FC = () => {
@@ -164,11 +172,29 @@ const StudentAva: React.FC = () => {
   const chunks = useRef<Blob[]>([]);
   const stream = useRef<MediaStream | null>(null);
   const started = useRef(0);
+  const liveDictation = useRef<{ stop: () => void } | null>(null);
+  const pendingVoiceUserId = useRef<string | null>(null);
+  const liveCaptionRef = useRef("");
+  const [liveCaption, setLiveCaption] = useState("");
 
   const push = (role: AvaTurn["role"], content: string) => {
     const id = `${Date.now()}-${role}-${Math.random().toString(16).slice(2)}`;
     setTurns((current) => [...current, { id, role, content }]);
     return id;
+  };
+
+  const patchTurn = (turnId: string, content: string) => {
+    setTurns((current) => current.map((turn) => (turn.id === turnId ? { ...turn, content } : turn)));
+  };
+
+  const stopLiveDictation = () => {
+    liveDictation.current?.stop();
+    liveDictation.current = null;
+  };
+
+  const resetLiveCaption = () => {
+    liveCaptionRef.current = "";
+    setLiveCaption("");
   };
 
   const beginSpokenTurn = () => {
@@ -434,11 +460,17 @@ const StudentAva: React.FC = () => {
       }
       const reply = await sendStudentAvaVoice(audio, language, uploadedNames.current, activeId);
       const spoken = reply.transcript?.trim() || "";
-      push(
-        "user",
-        [spoken, file ? `(Uploaded ${file.name})` : ""].filter(Boolean).join("\n") ||
-          (file ? `Uploaded ${file.name}` : "Voice message"),
-      );
+      const captionFallback = liveCaptionRef.current.trim();
+      const userText =
+        [spoken || captionFallback, file ? `(Uploaded ${file.name})` : ""].filter(Boolean).join("\n")
+        || (file ? `Uploaded ${file.name}` : "Voice message");
+      if (pendingVoiceUserId.current) {
+        patchTurn(pendingVoiceUserId.current, userText);
+        pendingVoiceUserId.current = null;
+      } else {
+        push("user", userText);
+      }
+      resetLiveCaption();
       const assistantText = sheet ? `${sheet}\n\n${citedReply(reply)}` : citedReply(reply);
       const messageId = push("assistant", assistantText);
       setPending(reply.pending_confirmation);
@@ -446,6 +478,11 @@ const StudentAva: React.FC = () => {
       finishSpokenTurn(messageId, reply.text);
     } catch (err) {
       voice.dismissLive();
+      if (pendingVoiceUserId.current) {
+        setTurns((current) => current.filter((turn) => turn.id !== pendingVoiceUserId.current));
+        pendingVoiceUserId.current = null;
+      }
+      resetLiveCaption();
       setError(mediaError(err));
       if (file) setPendingFile(file);
     } finally {
@@ -462,13 +499,21 @@ const StudentAva: React.FC = () => {
       return;
     }
     live.onstop = () => {
+      stopLiveDictation();
       const blob = new Blob(chunks.current, { type: live.mimeType || "audio/webm" });
       stopTracks();
-      if (!sendClipNow) return;
-      if (blob.size < 256) {
-        setError("No audio was captured. Press the microphone, speak, then press the square to send.");
+      if (!sendClipNow) {
+        resetLiveCaption();
+        pendingVoiceUserId.current = null;
         return;
       }
+      if (blob.size < 1024) {
+        resetLiveCaption();
+        setError("No audio was captured. Press the microphone, speak for a few seconds, then press the square to send.");
+        return;
+      }
+      const preview = liveCaptionRef.current.trim();
+      pendingVoiceUserId.current = push("user", preview || "Transcribing your voice…");
       void sendClip(blob);
     };
     try {
@@ -533,11 +578,20 @@ const StudentAva: React.FC = () => {
       session.ondataavailable = (event) => {
         if (event.data.size > 0) chunks.current.push(event.data);
       };
+      resetLiveCaption();
+      pendingVoiceUserId.current = null;
+      stopLiveDictation();
+      liveDictation.current = startLiveDictation(language, (text) => {
+        liveCaptionRef.current = text;
+        setLiveCaption(text);
+      });
       session.start(250);
       started.current = Date.now();
       setElapsed(0);
       setRecording(true);
     } catch (err) {
+      stopLiveDictation();
+      resetLiveCaption();
       stopTracks();
       setError(mediaError(err));
     }
@@ -826,12 +880,16 @@ const StudentAva: React.FC = () => {
           <label className="min-w-0 flex-1">
             <span className="sr-only">Message the AI Voice Assistant</span>
             <input
-              value={draft}
+              value={recording ? liveCaption : draft}
               onChange={(event) => setDraft(event.target.value)}
-              disabled={!!pending || busy || recording}
+              readOnly={recording}
+              disabled={!!pending || busy}
+              aria-live={recording ? "polite" : undefined}
               placeholder={
                 recording
-                  ? "Recording… press the square to send"
+                  ? liveCaption
+                    ? "Listening… your words appear here as you speak"
+                    : "Listening… speak now (live captions when your browser supports them)"
                   : pendingFile
                     ? "Add a message with this file (optional)"
                     : "Ask, attach a file with +, or press the microphone"
