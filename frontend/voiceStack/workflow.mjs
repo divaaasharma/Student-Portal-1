@@ -6,14 +6,15 @@
 const RESEARCH_RE =
   /\b(research\s+papers?|reserch|real-?world\s+research|search\s+(?:for\s+)?(?:papers?|literature|pprs)|fetch\s+(?:research\s+)?papers?|pub\s*med|pomed|from\s+pubmed|evidence(?:-based)?|literature\s+search|journal\s+articles?|citations?|clinical\s+trials?|systematic\s+reviews?|meta-?analys(?:is|es)|pmid)\b/i;
 const QUIZ_START_RE =
-  /\b(generate\s+(?:a\s+)?quiz|create\s+(?:a\s+)?quiz|quiz\s+me|test\s+me|mcqs?|multiple\s+choice)\b/i;
+  /\b(generate\s+(?:a\s+)?quiz|create\s+(?:a\s+)?quiz|quiz\s+me|test\s+me|mcqs?|multiple\s+choice|quiz\s+on\s+what)\b/i;
 const CASE_RE =
   /\b(clinical\s+case|case\s+stud(?:y|ies)|patient\s+presents|vignette|simulate\s+(?:a\s+)?case)\b/i;
 const EXPLAIN_RE =
   /\b(explain|what\s+is|what\s+are|describe|teach\s+me|help\s+me\s+understand|how\s+does)\b/i;
 const DRUG_RE =
   /\b(drug|dose|dosing|interaction|pharmacology|mechanism\s+of\s+action)\b|\b\w+(?:mab|nib|olol|pril|sartan|statin|mycin|cillin)\b/i;
-const PLANNER_RE = /\b(study\s+plan|calendar|streak|schedule|remind|planner)\b/i;
+const PLANNER_RE = /\b(study\s+plan|calendar|streak|schedule|remind|planner|dashboard)\b/i;
+const ROADMAP_RE = /\b(road\s*map|roadmap|prep\s+plan|study\s+roadmap)\b/i;
 const REVISION_RE = /\b(revis\w*|flashcards?|spaced\s+repetition|due\s+cards?)\b/i;
 const QUIZ_STOP_RE = /\b(stop|cancel|skip|end)\s+(?:the\s+)?quiz\b/i;
 const QUIZ_ANSWER_RE = /^(?:answer[:\s]*)?([A-D])(?:[).:\s]|$)/i;
@@ -70,7 +71,10 @@ export function detectWorkflow(utterance, state = {}) {
   if (DRUG_RE.test(lower) && !RESEARCH_RE.test(lower)) {
     return { id: "drug", agents: WORKFLOW_AGENTS.drug, clearQuiz: true, exclusive: true };
   }
-  if (PLANNER_RE.test(lower)) {
+  if (ROADMAP_RE.test(lower)) {
+    return { id: "roadmap", agents: ["tutor"], clearQuiz: !!activeQuiz, exclusive: true };
+  }
+  if (PLANNER_RE.test(lower) && !ROADMAP_RE.test(lower) && !/\broad\s*map\b/i.test(lower)) {
     return { id: "planner", agents: WORKFLOW_AGENTS.planner, clearQuiz: !!activeQuiz, exclusive: true };
   }
   if (REVISION_RE.test(lower)) {

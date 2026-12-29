@@ -182,7 +182,7 @@ async function loadAvaContext(studentId, sessionId, preserveMemory) {
   if (!enabled) return { sessionId: session.id, preserveMemory: false, summary: "", recentTurns: [] };
   if (await ensureTables()) {
     const result = await portalDbQuery(
-      `SELECT role, content, sequence, created_at FROM ava_messages
+      `SELECT role, content, sequence, created_at, metadata FROM ava_messages
        WHERE session_id=$1 ORDER BY sequence DESC LIMIT $2`,
       [session.id, AVA_RECENT_TURN_LIMIT],
     );

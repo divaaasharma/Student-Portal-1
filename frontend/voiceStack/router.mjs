@@ -65,7 +65,7 @@ const FALLBACK_PLAN = (utterance, brief = {}) => {
   else if (DRUG_QUERY.test(u)) agents[0] = "drug";
   else if (RESEARCH_QUERY.test(u) || /\bwhat'?s new\b/.test(u)) agents[0] = "research";
   else if (/\b(case|patient|diagnos)\b/.test(u)) agents[0] = "case";
-  else if (/\b(plan|calendar|streak|schedule)\b/.test(u)) agents[0] = "planner";
+  else if (/\b(study\s+plan|calendar|streak|schedule|dashboard)\b/.test(u)) agents[0] = "planner";
   else if (/\b(this document|my notes|this pdf|attached|uploaded file|lecture notes?|from the slides?)\b/.test(u)) {
     agents.unshift("document");
   }

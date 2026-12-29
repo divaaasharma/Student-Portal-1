@@ -100,7 +100,7 @@ try {
   const chat = await api("/api/student/assistant/chat", {
     method: "POST",
     body: {
-      message: "My target exam is NEET-PG.",
+      message: "my target exams is neet pg",
       session_id: "e2e-memory-session",
       preserve_memory: true,
     },
@@ -125,6 +125,21 @@ try {
     console.log(`  ✓ memory-profile total=${profile.data.total}`);
   }
 
+  const casualRecall = await api("/api/student/assistant/chat", {
+    method: "POST",
+    body: {
+      message: "so what u rember about me",
+      session_id: "e2e-memory-session",
+      preserve_memory: true,
+    },
+  });
+  if (casualRecall.status !== 200 || !/neet\s*[- ]?\s*pg|Here.s what I remember/i.test(String(casualRecall.data?.text || ""))) {
+    console.error("  ✗ casual memory list", casualRecall.data?.text);
+    failed += 1;
+  } else {
+    console.log("  ✓ casual “what you remember” phrasing");
+  }
+
   const recall = await api("/api/student/assistant/chat", {
     method: "POST",
     body: {
@@ -133,7 +148,7 @@ try {
       preserve_memory: true,
     },
   });
-  if (recall.status !== 200 || !/NEET-PG/i.test(String(recall.data?.text || ""))) {
+  if (recall.status !== 200 || !/neet\s*[- ]?\s*pg/i.test(String(recall.data?.text || ""))) {
     console.error("  ✗ memory recall reply", recall.data?.text);
     failed += 1;
   } else {

@@ -4,6 +4,8 @@ import { createVoiceAgents, runAgentsParallel } from "./agents.mjs";
 import { verifyAgentOutputs, validateWorkflowReply } from "./verifier.mjs";
 import { composeSpokenScript } from "./composer.mjs";
 import { detectWorkflow, extractQuizTopic, parseQuizAnswer, publicQuizSession } from "./workflow.mjs";
+import { classifyTurnIntent, researchTopicsFromContext } from "./turnIntent.mjs";
+import { expandDocumentFollowUp } from "../studyMaterial.mjs";
 import {
   formatQuizFeedback,
   formatQuizIntro,
@@ -35,22 +37,93 @@ function updateMastery(learning, topic, correct) {
   current.next_review_at = new Date(Date.now() + intervalDays * 86400000).toISOString();
 }
 
-function isResearchHistoryRecall(utterance) {
-  const text = String(utterance || "");
-  const mentionsResearch = /\b(research(?:ed)?|search(?:ed)?|looked up|papers?|literature|study|studied)\b/i.test(text);
-  const refersToPast = /\b(previously|earlier|before|last time|in the past|pehle|pahle|maine|ki thi|kiya tha|dekha tha)\b/i.test(text);
-  return mentionsResearch && refersToPast;
-}
-
 function researchHistoryReply(ctx) {
-  const activityTopics = (ctx.activities || [])
-    .filter((row) => row.source === "medical_research" && row.topic_text)
-    .map((row) => String(row.topic_text).trim());
-  const topics = [...new Set([...activityTopics, ...(ctx.recent_research || [])].filter(Boolean))].slice(0, 3);
+  const topics = researchTopicsFromContext(ctx).slice(0, 3);
   if (!topics.length) {
     return "I can’t verify that from your saved research activity. If it was in another chat or was not saved, tell me the topic and I’ll continue without pretending I remember it.";
   }
   return `Yes — your saved research activity includes ${topics.join(", ")}. What would you like to revisit about it?`;
+}
+
+function roadmapKickoffText(ctx, examHint = "") {
+  const fromMemory = (ctx.memories || []).find((row) => row.kind === "goal" && /exam/i.test(row.subject))?.content?.value;
+  const exam = examHint || fromMemory || "your exam";
+  return (
+    `Yes — I can build a ${exam} study roadmap with you. ` +
+    `Share (1) exam date or months left, (2) daily study hours, and (3) two or three weak subjects. ` +
+    `Then I’ll outline a week-by-week plan and we can quiz those weak areas.`
+  );
+}
+
+async function startQuizForTopic(topic, { learning, user, store, chatJson, deps, workflowId = "quiz_start" }) {
+  const questions = await generateQuizQuestions(topic, chatJson);
+  if (!questions?.length) {
+    return {
+      text: "I could not build structured MCQs right now. Try a narrower topic.",
+      citations: [],
+      tools_used: ["orchestrator", "quiz"],
+      workflow: workflowId,
+      metrics: { claims_checked: 0, abstain: true },
+      agents: [],
+      learning: { weak_topics: [] },
+    };
+  }
+  learning.active_quiz = startQuizSession(topic, questions);
+  if (typeof deps.saveAvaLearning === "function") await deps.saveAvaLearning(user.user_id, learning);
+  else deps.writeStore?.(store);
+  const first = learning.active_quiz.questions[0];
+  return {
+    text: `${formatQuizIntro(learning.active_quiz)}\n\nQuestion 1 of ${learning.active_quiz.questions.length}:\n${first.stem}`,
+    citations: [],
+    quiz_session: publicQuizSession(learning.active_quiz),
+    tools_used: ["orchestrator", "quiz", "intent"],
+    workflow: workflowId,
+    metrics: { claims_checked: questions.length, abstain: false },
+    agents: [{ agent: "quiz", text: first.stem }],
+    learning: { weak_topics: [] },
+  };
+}
+
+async function handleQuizIntent(intent, ctx, utterance, { learning, user, store, chatJson, deps }) {
+  let topic = intent.topic;
+  if (intent.topic_source === "history" || (!topic && intent.intent === "quiz")) {
+    const topics = researchTopicsFromContext(ctx);
+    if (topics.length === 1) {
+      topic = topics[0];
+    } else if (topics.length > 1) {
+      return {
+        text: `I can quiz you on your recent research topics: ${topics.slice(0, 3).map((t, i) => `${i + 1}) ${t}`).join("; ")}. Reply with a number, a topic name, or say “mix” for a blended quiz.`,
+        citations: [],
+        tools_used: ["orchestrator", "quiz", "intent-clarify"],
+        workflow: "quiz_start",
+        metrics: { claims_checked: 0, abstain: false },
+        agents: [],
+        learning: { weak_topics: [] },
+      };
+    } else if (!topic) {
+      return {
+        text: intent.clarify_question || "I don’t have saved research topics yet. Name a topic to quiz on, or run a search in AI Medical Research first.",
+        citations: [],
+        tools_used: ["orchestrator", "clarify"],
+        workflow: "quiz_start",
+        metrics: { claims_checked: 0, abstain: true },
+        agents: [],
+        learning: { weak_topics: [] },
+      };
+    }
+  }
+  if (!topic) {
+    return {
+      text: intent.clarify_question || "What topic should I quiz you on?",
+      citations: [],
+      tools_used: ["orchestrator", "clarify"],
+      workflow: "quiz_start",
+      metrics: { claims_checked: 0, abstain: true },
+      agents: [],
+      learning: { weak_topics: [] },
+    };
+  }
+  return startQuizForTopic(topic, { learning, user, store, chatJson, deps });
 }
 
 /**
@@ -70,13 +143,92 @@ export async function handleOrchestratedTurn({
   const learning = typeof deps.loadAvaLearning === "function"
     ? await deps.loadAvaLearning(user.user_id)
     : legacyLearningState(store, user.user_id);
+  utterance = expandDocumentFollowUp(utterance, conversationContext?.studyMaterial);
   const ctx = buildVoiceContext(store, user, utterance, { language, activeFiles, conversationContext, learningState: learning });
-  if (isResearchHistoryRecall(utterance)) {
+  const priorTopics = researchTopicsFromContext(ctx).slice(0, 3);
+  const numbered = String(utterance || "").trim().match(/^([1-3])$/);
+  if (numbered && priorTopics[Number(numbered[1]) - 1]) {
+    return startQuizForTopic(priorTopics[Number(numbered[1]) - 1], { learning, user, store, chatJson, deps });
+  }
+  if (/^\s*mix\s*$/i.test(String(utterance || "")) && priorTopics.length) {
+    return startQuizForTopic(priorTopics.join(" — "), { learning, user, store, chatJson, deps });
+  }
+
+  const turnIntent = await classifyTurnIntent(utterance, {
+    ...ctx,
+    recent_turns: ctx.recent_turns,
+    recent_research: ctx.recent_research,
+    activities: ctx.activities,
+  }, chatJson);
+
+  if (turnIntent.intent === "quiz") {
+    return handleQuizIntent(turnIntent, ctx, utterance, { learning, user, store, chatJson, deps });
+  }
+  if (turnIntent.intent === "profile_update" && turnIntent.topic) {
+    const saved = typeof deps.saveExamGoal === "function" ? await deps.saveExamGoal(turnIntent.topic) : null;
+    const exam = saved?.content?.value || turnIntent.topic;
+    return {
+      text: `Got it — you’re preparing for ${exam}. I saved that to your profile. Want a study roadmap, or say “quiz me on …”?`,
+      citations: [],
+      tools_used: ["orchestrator", "profile_update"],
+      metrics: { claims_checked: 1, abstain: false },
+      agents: [],
+      learning: { weak_topics: [] },
+    };
+  }
+  if (turnIntent.intent === "roadmap") {
+    return {
+      text: roadmapKickoffText(ctx, turnIntent.topic),
+      citations: [],
+      tools_used: ["orchestrator", "roadmap"],
+      metrics: { claims_checked: 1, abstain: false },
+      agents: [],
+      learning: { weak_topics: [] },
+    };
+  }
+  if (turnIntent.intent === "clarify" && turnIntent.clarify_question) {
+    return {
+      text: turnIntent.clarify_question,
+      citations: [],
+      tools_used: ["orchestrator", "clarify"],
+      metrics: { claims_checked: 0, abstain: true },
+      agents: [],
+      learning: { weak_topics: [] },
+    };
+  }
+  if (turnIntent.intent === "research" && turnIntent.topic_source === "history") {
     return {
       text: researchHistoryReply(ctx),
       citations: [],
       tools_used: ["orchestrator", "activity-history"],
       metrics: { claims_checked: 1, abstain: false },
+      agents: [],
+      learning: { weak_topics: [] },
+    };
+  }
+  if (turnIntent.intent === "progress") {
+    ctx.streak_days = deps.streakDays ?? 0;
+    const agentRegistry = createVoiceAgents(deps);
+    const plannerText = await agentRegistry.planner(utterance, ctx);
+    return {
+      text: plannerText,
+      citations: [],
+      tools_used: ["orchestrator", "progress"],
+      metrics: { claims_checked: 1, abstain: false },
+      agents: [{ agent: "planner", text: plannerText }],
+      learning: { weak_topics: [] },
+    };
+  }
+  if (/\b(?:what\s+(?:do\s+)?you\s+remember|what\s+u\s+remember|my\s+memories)\b/i.test(utterance) && /\b(?:about\s+me|memories?)\b/i.test(utterance)) {
+    const rows = ctx.memories || [];
+    const text = rows.length
+      ? `Here’s what I remember:\n${rows.slice(0, 12).map((row) => `- ${row.subject}: ${row.content?.value || ""}`).join("\n")}`
+      : "I don’t have any long-term memories saved about you yet. Say “My target exam is …” or use Settings to confirm long-term memory is on.";
+  return {
+      text,
+      citations: [],
+      tools_used: ["orchestrator", "memory-profile"],
+      metrics: { claims_checked: rows.length, abstain: false },
       agents: [],
       learning: { weak_topics: [] },
     };
@@ -156,31 +308,16 @@ export async function handleOrchestratedTurn({
       ctx.weak_topics?.[0] ||
       planTopicFromUtterance(utterance) ||
       "general pathology";
-    const questions = await generateQuizQuestions(topic, chatJson);
-    if (!questions?.length) {
-      return {
-        text: "I could not build structured MCQs right now. Try again or narrow the topic, for example: quiz on nephrotic syndrome.",
-        citations: [],
-        tools_used: ["orchestrator", "quiz"],
-        workflow: workflow.id,
-        metrics: { claims_checked: 0, abstain: true },
-        agents: [],
-        learning: { weak_topics: [] },
-      };
-    }
-    learning.active_quiz = startQuizSession(topic, questions);
-    if (typeof deps.saveAvaLearning === "function") await deps.saveAvaLearning(user.user_id, learning);
-    else deps.writeStore?.(store);
-    const intro = formatQuizIntro(learning.active_quiz);
-    const first = learning.active_quiz.questions[0];
+    return startQuizForTopic(topic, { learning, user, store, chatJson, deps, workflowId: workflow.id });
+  }
+  if (workflow.id === "roadmap") {
     return {
-      text: `${intro}\n\nQuestion 1 of ${learning.active_quiz.questions.length}:\n${first.stem}`,
+      text: roadmapKickoffText(ctx),
       citations: [],
-      quiz_session: publicQuizSession(learning.active_quiz),
-      tools_used: ["orchestrator", "quiz", "verifier"],
+      tools_used: ["orchestrator", "roadmap"],
       workflow: workflow.id,
-      metrics: { claims_checked: questions.length, abstain: false },
-      agents: [{ agent: "quiz", text: first.stem }],
+      metrics: { claims_checked: 1, abstain: false },
+      agents: [],
       learning: { weak_topics: [] },
     };
   }
