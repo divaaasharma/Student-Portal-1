@@ -63,5 +63,11 @@ export function useCommunityModeration() {
 
   useCommunityModerationEvents(refresh);
 
+  useEffect(() => {
+    const onRefresh = () => refresh();
+    window.addEventListener("dkai:moderation-refresh", onRefresh);
+    return () => window.removeEventListener("dkai:moderation-refresh", onRefresh);
+  }, [refresh]);
+
   return { history, loading, error, refresh, revision };
 }

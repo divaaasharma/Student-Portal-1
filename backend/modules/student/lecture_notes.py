@@ -80,16 +80,23 @@ def _require(db: Session, user, note_id: str) -> StudentLectureNote:
 
 
 def serialize_note(row: StudentLectureNote, include_text: bool = False) -> dict:
+    notes = row.notes or {}
     payload = {
         "id": str(row.id),
         "title": row.title,
         "source_kind": row.source_kind,
         "filename": row.filename,
-        "notes": row.notes,
+        "notes": notes,
         "created_at": row.created_at.isoformat() if row.created_at else None,
+        "short_summary": notes.get("short_summary") or "",
+        "key_takeaways": notes.get("key_takeaways") or [],
+        "important_topics": notes.get("important_topics") or [],
+        "detailed_notes": notes.get("detailed_notes") or {},
+        "practice_questions": notes.get("practice_questions") or [],
     }
     if include_text:
         payload["source_text"] = row.source_text
+        payload["transcription"] = row.source_text
     return payload
 
 
@@ -98,7 +105,7 @@ def _kind(filename: str, content_type: str) -> str:
     media = (content_type or "").split(";", 1)[0].strip().lower()
     if name in {".mp4", ".mov", ".webm"} or media.startswith("video/"):
         return "video"
-    if name in {".mp3", ".wav", ".m4a", ".ogg"} or media.startswith("audio/"):
+    if name in {".mp3", ".wav", ".m4a", ".ogg", ".aac", ".webm"} or media.startswith("audio/"):
         return "audio"
     if name == ".pdf" or media == "application/pdf":
         return "pdf"
@@ -150,25 +157,66 @@ def io_bytes(data: bytes):
     return io.BytesIO(data)
 
 
+def _transcribe_audio_file(audio: Path, offset_seconds: int = 0) -> str:
+    from modules.student.evidence_voice import transcribe_clip
+
+    raw = transcribe_clip(
+        audio.read_bytes(), "audio.mp3", "", max_bytes=24 * 1024 * 1024, with_timestamps=True,
+    )
+    if offset_seconds <= 0:
+        return raw
+    shifted = []
+    for line in raw.splitlines():
+        match = re.match(r"^\[(\d{2}):(\d{2})\]\s*(.*)$", line.strip())
+        if not match:
+            shifted.append(line)
+            continue
+        total = int(match.group(1)) * 60 + int(match.group(2)) + offset_seconds
+        shifted.append(f"[{total // 60:02d}:{total % 60:02d}] {match.group(3)}")
+    return "\n".join(shifted)
+
+
 def transcribe_media(data: bytes, filename: str) -> str:
     suffix = Path(filename or "lecture.bin").suffix or ".mp4"
     try:
         with tempfile.TemporaryDirectory() as folder:
-            source = Path(folder) / f"source{suffix}"
-            audio = Path(folder) / "audio.mp3"
+            root = Path(folder)
+            source = root / f"source{suffix}"
+            audio = root / "audio.mp3"
             source.write_bytes(data)
             subprocess.run(
                 ["ffmpeg", "-y", "-i", str(source), "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k", str(audio)],
-                check=True, capture_output=True, timeout=300,
+                check=True, capture_output=True, timeout=600,
             )
             if not audio.exists() or audio.stat().st_size == 0:
                 raise RuntimeError("empty audio")
-            if audio.stat().st_size > 24 * 1024 * 1024:
-                raise HTTPException(status.HTTP_400_BAD_REQUEST, "The lecture audio is too long to transcribe in one pass.")
             from modules.student.evidence_voice import transcribe_clip
-            return transcribe_clip(
-                audio.read_bytes(), "audio.mp3", "", max_bytes=24 * 1024 * 1024, with_timestamps=True,
+
+            chunk_limit = 22 * 1024 * 1024
+            if audio.stat().st_size <= chunk_limit:
+                return transcribe_clip(
+                    audio.read_bytes(), "audio.mp3", "", max_bytes=24 * 1024 * 1024, with_timestamps=True,
+                )
+            segment_pattern = root / "segment_%03d.mp3"
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-i", str(audio), "-f", "segment", "-segment_time", "600",
+                    "-ac", "1", "-ar", "16000", "-b:a", "32k", str(segment_pattern),
+                ],
+                check=True, capture_output=True, timeout=900,
             )
+            parts = sorted(root.glob("segment_*.mp3"))
+            if not parts:
+                raise RuntimeError("no segments")
+            merged: list[str] = []
+            for index, part in enumerate(parts):
+                if part.stat().st_size > chunk_limit:
+                    raise HTTPException(
+                        status.HTTP_400_BAD_REQUEST,
+                        "One section of this lecture is too long to transcribe. Try a shorter clip.",
+                    )
+                merged.append(_transcribe_audio_file(part, offset_seconds=index * 600))
+            return normalize_space("\n".join(merged))
     except HTTPException:
         raise
     except FileNotFoundError as exc:
@@ -222,11 +270,112 @@ def structure_notes(source: str) -> dict:
     return {"title": title, "topics": topics[:8]}
 
 
+ENRICH_SYSTEM = (
+    "You write lecture study material for a medical student using ONLY the transcript below. "
+    "Return one JSON object with keys: short_summary, important_topics, key_takeaways, detailed_notes, practice_questions. "
+    "short_summary: 4-8 sentences on what the teacher covered. "
+    "important_topics: array of 3-10 topic name strings. "
+    "key_takeaways: array of 5-12 bullet strings for revision. "
+    "detailed_notes: object with keys introduction, main_topics, definitions, examples, key_concepts, important_facts, "
+    "teacher_instructions, conclusion, revision_points (each a string, use paragraphs or bullet lines). "
+    "practice_questions: array of 4-8 objects with prompt and answer grounded in the lecture. "
+    "Do not invent content outside the transcript."
+)
+
+
+def enrich_lecture_metadata(source: str, structured: dict) -> dict:
+    client = get_bedrock_client()
+    if client is None:
+        structured.setdefault("short_summary", structured["topics"][0]["explanation"][:600] if structured.get("topics") else "")
+        structured.setdefault("key_takeaways", [])
+        structured.setdefault("important_topics", [t.get("name") for t in structured.get("topics") or [] if t.get("name")])
+        structured.setdefault("detailed_notes", {})
+        structured.setdefault("practice_questions", all_questions(structured))
+        return structured
+    model = resolve_bedrock_model_id(os.getenv("DIA_BEDROCK_MODEL", ""))
+    try:
+        response = client.messages.create(
+            model=model, max_tokens=4500, temperature=0,
+            system=ENRICH_SYSTEM,
+            messages=[{"role": "user", "content": source[:MAX_SOURCE_CHARS]}],
+        )
+        raw = bedrock_message_text(response).strip()
+        data = json.loads(raw[raw.find("{") : raw.rfind("}") + 1])
+    except Exception:
+        structured.setdefault("short_summary", "")
+        structured.setdefault("key_takeaways", [])
+        structured.setdefault("important_topics", [])
+        structured.setdefault("detailed_notes", {})
+        structured.setdefault("practice_questions", all_questions(structured))
+        return structured
+    structured["short_summary"] = normalize_space(str(data.get("short_summary") or ""))[:2500]
+    structured["important_topics"] = [
+        normalize_space(str(item))[:160] for item in (data.get("important_topics") or []) if str(item).strip()
+    ][:12]
+    structured["key_takeaways"] = [
+        normalize_space(str(item))[:400] for item in (data.get("key_takeaways") or []) if str(item).strip()
+    ][:14]
+    detailed = data.get("detailed_notes") if isinstance(data.get("detailed_notes"), dict) else {}
+    structured["detailed_notes"] = {
+        key: normalize_space(str(detailed.get(key) or ""))[:3000]
+        for key in (
+            "introduction", "main_topics", "definitions", "examples", "key_concepts", "important_facts",
+            "teacher_instructions", "conclusion", "revision_points",
+        )
+    }
+    practice = []
+    for item in data.get("practice_questions") or []:
+        if not isinstance(item, dict):
+            continue
+        prompt = normalize_space(str(item.get("prompt") or ""))[:400]
+        answer = normalize_space(str(item.get("answer") or ""))[:800]
+        if prompt and answer:
+            practice.append({"prompt": prompt, "answer": answer})
+    if not practice:
+        practice = all_questions(structured)
+    structured["practice_questions"] = practice[:10]
+    return structured
+
+
+def regenerate_lecture_section(db: Session, user, note_id: str, section: str) -> dict:
+    row = _require(db, user, note_id)
+    source = (row.source_text or "").strip()
+    if not source:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "This lecture has no transcript.")
+    wanted = (section or "summary").strip().casefold()
+    notes = dict(row.notes or {})
+    base = {"title": notes.get("title") or row.title, "topics": notes.get("topics") or []}
+    if wanted in {"summary", "short_summary"}:
+        enriched = enrich_lecture_metadata(source, base)
+        notes["short_summary"] = enriched.get("short_summary") or ""
+    elif wanted in {"notes", "detailed", "detailed_notes"}:
+        enriched = enrich_lecture_metadata(source, base)
+        notes["detailed_notes"] = enriched.get("detailed_notes") or {}
+        notes["key_takeaways"] = enriched.get("key_takeaways") or notes.get("key_takeaways") or []
+        notes["important_topics"] = enriched.get("important_topics") or notes.get("important_topics") or []
+    elif wanted in {"questions", "practice", "practice_questions"}:
+        enriched = enrich_lecture_metadata(source, base)
+        notes["practice_questions"] = enriched.get("practice_questions") or []
+    elif wanted == "topics":
+        refreshed = structure_notes(source)
+        notes.update(enrich_lecture_metadata(source, refreshed))
+    else:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Unknown section to regenerate.")
+    row.notes = notes
+    flag_modified(row, "notes")
+    db.commit()
+    db.refresh(row)
+    payload = serialize_note(row, include_text=True)
+    payload["assistant_text"] = lecture_study_brief(row)
+    return payload
+
+
 def create_notes(db: Session, user, data: bytes, filename: str, content_type: str) -> dict:
     kind, source = extract_source(data, filename, content_type)
     if refuses_clinical_act(source[:1000]):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "This assistant does not extract diagnostic impressions from clinical recordings.")
     notes = structure_notes(source)
+    notes = enrich_lecture_metadata(source, notes)
     row = StudentLectureNote(
         owner_user_id=user.id,
         title=notes["title"],
@@ -239,9 +388,26 @@ def create_notes(db: Session, user, data: bytes, filename: str, content_type: st
     db.add(row)
     db.commit()
     db.refresh(row)
-    payload = serialize_note(row)
-    payload["assistant_text"] = research_brief(row)
+    payload = serialize_note(row, include_text=True)
+    payload["assistant_text"] = lecture_study_brief(row)
     return payload
+
+
+def lecture_study_brief(row: StudentLectureNote) -> str:
+    """Student-facing brief after lecture upload (audio, video, or document)."""
+    notes = row.notes or {}
+    summary = normalize_space(str(notes.get("short_summary") or ""))
+    if not summary:
+        return research_brief(row)
+    title = row.title or "Lecture"
+    takeaways = notes.get("key_takeaways") or []
+    takeaway_block = "\n".join(f"- {item}" for item in takeaways[:6]) or "- Open Detailed Notes for the full breakdown."
+    return (
+        f"Lecture ready: {title}\n\n"
+        f"Short summary\n{summary}\n\n"
+        f"Key takeaways\n{takeaway_block}\n\n"
+        "Ask me to explain any topic, create MCQs, or prepare exam questions from this lecture."
+    )[:4000]
 
 
 def all_questions(notes: dict) -> list[dict]:
@@ -444,6 +610,11 @@ def select_workspace_note(
         if len(stem) >= 3 and stem in folded:
             return row, None
     for name in reversed(active_files or []):
+        uid = _uuid(name)
+        if uid is not None:
+            row = db.get(StudentLectureNote, uid)
+            if row is not None and str(row.owner_user_id) == str(user.id):
+                return row, None
         match = next((row for row in rows if _same_file(row.filename, name)), None)
         if match is not None:
             return match, None

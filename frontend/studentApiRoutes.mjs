@@ -20,10 +20,17 @@ import {
   communityDbEnabled,
   ensureCommunityDb,
   insertCommunityMessage,
+  getCommunityMessageInChannel,
   getCommunityMessagesByIds,
   listCommunityActivityTimestamps,
   listCommunityMessages,
 } from "./communityDb.mjs";
+import {
+  ensureModeration,
+  moderationMeForUser,
+  recordCommunityReport,
+  REPORT_REASONS,
+} from "./communityModerationStore.mjs";
 import {
   findMessageById,
   MAX_PINS_PER_USER,
@@ -59,12 +66,15 @@ import {
   activeStudyRefsFromTurns,
   resolveSessionActiveFiles,
   resolveStudyMaterial,
+  resolveStudyMaterialAsync,
   shouldBindToUploadedDocuments,
+  isLabReportFollowUpQuestion,
 } from "./studyMaterial.mjs";
 import { assertAudioResponseBuffer, looksLikeBinaryLeakInText, sanitizeTextForLlm } from "./avaContentGuard.mjs";
 import {
   createOpenaiChatClient,
   processLectureUpload,
+  enrichLectureNoteFromText,
   validateLectureUpload,
 } from "./lecturePipeline.mjs";
 import {
@@ -73,12 +83,28 @@ import {
   excerptFromUpload,
   groundedAnswer,
   readAnalyserStored,
+  readDocumentBytes,
+  documentHasOpenableContent,
+  storedFileDownloadable,
   readMultipartUpload,
   serializeDocument,
   serializeMessage,
   storeAnalyserFile,
   validateAnalyserUpload,
 } from "./analyserService.mjs";
+import {
+  buildLectureNoteFromUpload,
+  enrichNotes,
+  lectureStudyBrief,
+  serializeLectureNote,
+  structureTopics,
+} from "./lectureNotesService.mjs";
+import {
+  listUserLectureNotes,
+  loadLectureNote,
+  persistLectureNote,
+  removeLectureNote,
+} from "./lectureNotePersistence.mjs";
 import { transcribeClip, transcriptionConfigured } from "./voiceTranscribe.mjs";
 import { voiceGatewayTextTurn, voiceOrchestratorEnabled } from "./voiceStack/gateway.mjs";
 import { attachVoiceAssistantWs } from "./voiceStack/gatewayWs.mjs";
@@ -189,6 +215,7 @@ async function readMessageDraft(req) {
     return {
       body: String(upload.fields?.body || upload.fields?.text || "").trim(),
       clientMessageId: String(upload.fields?.client_message_id || "").trim(),
+      voiceDurationMs: Number(upload.fields?.voice_duration_ms || 0) || null,
       files: upload.file?.data?.length ? [upload.file] : [],
     };
   }
@@ -196,6 +223,7 @@ async function readMessageDraft(req) {
   return {
     body: String(req.body?.body || req.body?.text || "").trim(),
     clientMessageId: String(req.body?.client_message_id || "").trim(),
+    voiceDurationMs: Number(req.body?.voice_duration_ms || 0) || null,
     files,
   };
 }
@@ -276,6 +304,8 @@ function ensurePlatformChannels(store) {
   if (!store.friends) store.friends = {};
   if (!store.friend_requests) store.friend_requests = {};
   if (!store.blocks) store.blocks = {};
+  if (!store.moderation_preferences) store.moderation_preferences = {};
+  ensureModeration(store);
 
   const seed = [
     {
@@ -310,6 +340,53 @@ function ensurePlatformChannels(store) {
   return store;
 }
 
+const PLATFORM_SPECIALTY_SLUGS = new Set(
+  STUDY_TOPICS.map((topic) => topic.toLowerCase().replace(/\s+/g, "-")),
+);
+
+function normalizeSpecialtyName(name) {
+  return String(name || "").trim().toLowerCase();
+}
+
+function specialtyChannelPriority(channel) {
+  if (PLATFORM_SPECIALTY_SLUGS.has(channel.slug)) return 0;
+  if (/^[a-z0-9-]+-[a-f0-9]{6}$/.test(String(channel.slug || ""))) return 2;
+  return 1;
+}
+
+/** Archives duplicate specialty rooms that share the same display name (keeps platform rooms). */
+function dedupeSpecialtyChannels(store) {
+  const winners = new Map();
+  let changed = false;
+  for (const channel of Object.values(store.channels)) {
+    if (channel.kind !== "specialty" || channel.is_archived) continue;
+    const key = normalizeSpecialtyName(channel.name);
+    if (!key) continue;
+    const prev = winners.get(key);
+    if (!prev) {
+      winners.set(key, channel);
+      continue;
+    }
+    let keep = prev;
+    let drop = channel;
+    const prevRank = specialtyChannelPriority(prev);
+    const nextRank = specialtyChannelPriority(channel);
+    if (nextRank < prevRank) {
+      keep = channel;
+      drop = prev;
+    } else if (nextRank === prevRank && String(channel.slug || "").length < String(prev.slug || "").length) {
+      keep = channel;
+      drop = prev;
+    }
+    if (drop !== keep && !drop.is_archived) {
+      drop.is_archived = true;
+      changed = true;
+    }
+    winners.set(key, keep);
+  }
+  return changed;
+}
+
 function ensureMember(store, slug, userId, role = "member") {
   const key = `${slug}:${userId}`;
   if (!store.channel_members[key]) {
@@ -320,6 +397,7 @@ function ensureMember(store, slug, userId, role = "member") {
 
 function communityDirectory(store, user) {
   ensurePlatformChannels(store);
+  if (dedupeSpecialtyChannels(store)) writeStore(store);
   const general = [];
   const study_specialties = [];
   const private_groups = [];
@@ -528,14 +606,16 @@ function parseActiveFiles(raw) {
   return [];
 }
 
-function lectureContextFor(user, activeFiles = [], studyMaterial = null) {
+function lectureContextFor(user, activeFiles = [], studyMaterial = null, utterance = "") {
   const refs = parseActiveFiles(activeFiles);
   if (!refs.length && !studyMaterial?.extractedText) return "";
   const store = ensurePlatformChannels(readStore());
-  const material = studyMaterial || resolveStudyMaterial(store, user.user_id, refs);
+  const material = studyMaterial || resolveStudyMaterial(store, user.user_id, refs, utterance);
   if (!material?.extractedText) return "";
   const excerpt = String(material.extractedText).trim().slice(0, 12_000);
-  const summaryBlock = material.summary ? `Brief summary (from their lecture):\n${material.summary}\n\n` : "";
+  const omitSummary = isLabReportFollowUpQuestion(utterance);
+  const summaryBlock =
+    !omitSummary && material.summary ? `Brief summary (from their lecture):\n${material.summary}\n\n` : "";
   const notesBlock = material.study_notes_markdown
     ? `Structured notes (ground truth for this upload):\n${String(material.study_notes_markdown).slice(0, 4000)}\n\n`
     : "";
@@ -583,11 +663,13 @@ async function llmReplyCore(message, user, language = "en", activeFiles = [], co
   const bindDocuments = shouldBindToUploadedDocuments(message, activeFiles);
   const filesForContext = bindDocuments ? activeFiles : [];
   const attachedDocGuard = bindDocuments
-    ? "This question is about the student's uploaded file(s). Use ONLY the excerpts below for facts — do not pull unrelated topics from earlier chat turns."
+    ? "This question is about the student's uploaded file(s). Use ONLY the excerpts below for facts — do not pull unrelated topics from earlier chat turns. " +
+      "Answer the student's latest question directly; do NOT repeat or paste your previous chat summary. " +
+      "For lab or blood reports, name specific tests, values, and low/high/abnormal findings when they appear in the excerpts."
     : activeFiles?.length
       ? "The student has uploads in this session, but this question is general medical study — answer from standard curriculum knowledge. Do not restrict yourself to upload excerpts unless they explicitly asked about their file."
       : "";
-  const docContext = lectureContextFor(user, filesForContext, conversationContext?.studyMaterial);
+  const docContext = lectureContextFor(user, filesForContext, conversationContext?.studyMaterial, message);
   const system = docContext
     ? `${avaSystemPrompt(user, { channel })}\n\n${languageLine}\n\n${turnLanguageGuard}\n\n${attachedDocGuard}\n\n${docContext}`
     : `${avaSystemPrompt(user, { channel })}\n\n${languageLine}\n\n${turnLanguageGuard}${attachedDocGuard ? `\n\n${attachedDocGuard}` : ""}`;
@@ -1007,26 +1089,201 @@ function workspaceActivityDayKeys(store, userId) {
   return keys;
 }
 
+function parseLibraryRef(libraryId) {
+  let raw = String(libraryId || "").trim();
+  try {
+    raw = decodeURIComponent(raw);
+  } catch {
+    // Keep the raw id when it is not URI-encoded.
+  }
+  const idx = raw.indexOf(":");
+  if (idx <= 0) {
+    return raw ? { source: "analyser", id: raw } : null;
+  }
+  const source = raw.slice(0, idx);
+  const rest = raw.slice(idx + 1);
+  if (source === "case") {
+    const idx2 = rest.indexOf(":");
+    if (idx2 <= 0) return null;
+    return { source, caseId: rest.slice(0, idx2), docId: rest.slice(idx2 + 1) };
+  }
+  return { source, id: rest };
+}
+
+function readStudentLibraryFile(store, userId, libraryId) {
+  const ref = parseLibraryRef(libraryId);
+  if (!ref) {
+    const err = new Error("Document not found");
+    err.statusCode = 404;
+    throw err;
+  }
+  const notFound = () => {
+    const err = new Error("Document not found");
+    err.statusCode = 404;
+    throw err;
+  };
+
+  const filePayload = (doc, { textName = "document.txt" } = {}) => {
+    const data = readDocumentBytes(doc);
+    const usedText = !storedFileDownloadable(doc) && String(doc.extracted_text || "").trim();
+    const contentType = usedText
+      ? "text/plain; charset=utf-8"
+      : (doc.content_type || "application/octet-stream");
+    let filename = doc.filename || textName;
+    if (usedText && /\.pdf$/i.test(filename)) filename = filename.replace(/\.pdf$/i, ".txt");
+    return { data, contentType, filename };
+  };
+
+  if (ref.source === "analyser") {
+    const doc = store.documents?.[ref.id];
+    if (!doc || doc.user_id !== userId) notFound();
+    return filePayload(doc);
+  }
+  if (ref.source === "library") {
+    const doc = store.file_library?.[ref.id];
+    if (!doc || doc.user_id !== userId) notFound();
+    return filePayload(doc);
+  }
+  if (ref.source === "generated") {
+    const doc = store.generated_documents?.[ref.id];
+    if (!doc || doc.user_id !== userId) notFound();
+    return filePayload(doc, { textName: "document.pdf" });
+  }
+  if (ref.source === "lecture") {
+    const note = store.lecture_notes?.[ref.id];
+    if (!note || note.user_id !== userId) notFound();
+    if (note.library_document_id) {
+      const lib = store.file_library?.[note.library_document_id];
+      if (lib && lib.user_id === userId) {
+        return filePayload(lib, { textName: note.filename || "lecture" });
+      }
+    }
+    const excerpt = String(note.excerpt || "").trim();
+    if (!excerpt) notFound();
+    const filename = note.filename || `${note.title || "lecture"}.txt`;
+    return {
+      data: Buffer.from(excerpt, "utf8"),
+      contentType: "text/plain; charset=utf-8",
+      filename: filename.toLowerCase().endsWith(".pdf") ? filename.replace(/\.pdf$/i, ".txt") : filename,
+    };
+  }
+  if (ref.source === "case") {
+    const item = store.cases?.[ref.caseId];
+    if (!item || item.user_id !== userId) notFound();
+    const doc = (item.documents || []).find((row) => row.id === ref.docId);
+    if (!doc) notFound();
+    return filePayload(doc);
+  }
+  notFound();
+}
+
+function libraryListDownloadable(store, userId, libraryId) {
+  const ref = parseLibraryRef(libraryId);
+  if (!ref) return false;
+  if (ref.source === "lecture") {
+    const note = store.lecture_notes?.[ref.id];
+    if (!note || note.user_id !== userId) return false;
+    if (note.library_document_id) {
+      const lib = store.file_library?.[note.library_document_id];
+      return Boolean(lib && lib.user_id === userId && documentHasOpenableContent(lib));
+    }
+    return Boolean(String(note.excerpt || "").trim());
+  }
+  if (ref.source === "case") {
+    const item = store.cases?.[ref.caseId];
+    const doc = item?.user_id === userId ? (item.documents || []).find((row) => row.id === ref.docId) : null;
+    return documentHasOpenableContent(doc);
+  }
+  if (ref.source === "analyser") {
+    const doc = store.documents?.[ref.id];
+    return Boolean(doc && doc.user_id === userId && documentHasOpenableContent(doc));
+  }
+  if (ref.source === "library") {
+    const doc = store.file_library?.[ref.id];
+    return Boolean(doc && doc.user_id === userId && documentHasOpenableContent(doc));
+  }
+  if (ref.source === "generated") {
+    const doc = store.generated_documents?.[ref.id];
+    return Boolean(doc && doc.user_id === userId && documentHasOpenableContent(doc));
+  }
+  return false;
+}
+
 function allStudentDocuments(store, userId) {
   const rows = [];
   for (const doc of Object.values(store.documents || {})) {
     if (doc.user_id !== userId) continue;
-    rows.push({ ...serializeDocument(doc), library_id: `analyser:${doc.id}`, source: doc.source_url ? "Website import" : "Document analyser", context: doc.source_url || "", downloadable: true });
+    const library_id = `analyser:${doc.id}`;
+    rows.push({
+      ...serializeDocument(doc),
+      library_id,
+      source: doc.source_url ? "Website import" : "Document analyser",
+      context: doc.source_url || "",
+      downloadable: libraryListDownloadable(store, userId, library_id),
+    });
   }
   for (const doc of Object.values(store.file_library || {})) {
     if (doc.user_id !== userId) continue;
-    rows.push({ id: doc.id, library_id: `library:${doc.id}`, filename: doc.filename, kind: doc.kind, content_type: doc.content_type, byte_size: doc.byte_size || 0, page_count: null, created_at: doc.created_at, source: doc.source || "Upload", context: doc.context || "", downloadable: true });
+    const library_id = `library:${doc.id}`;
+    rows.push({
+      id: doc.id,
+      library_id,
+      filename: doc.filename,
+      kind: doc.kind,
+      content_type: doc.content_type,
+      byte_size: doc.byte_size || 0,
+      page_count: null,
+      created_at: doc.created_at,
+      source: doc.source || "Upload",
+      context: doc.context || "",
+      downloadable: libraryListDownloadable(store, userId, library_id),
+    });
   }
   for (const note of Object.values(store.lecture_notes || {})) {
     if (note.user_id !== userId || note.library_document_id) continue;
-    rows.push({ id: note.id, library_id: `lecture:${note.id}`, filename: note.filename || `${note.title || "Lecture notes"}.txt`, kind: String(note.filename || "").toLowerCase().endsWith(".pdf") ? "pdf" : "note", content_type: "text/plain", byte_size: Buffer.byteLength(note.excerpt || ""), page_count: note.page_count || null, created_at: note.created_at, source: "AI Voice Assistant", context: "Lecture upload", downloadable: false });
+    const library_id = `lecture:${note.id}`;
+    rows.push({
+      id: note.id,
+      library_id,
+      filename: note.filename || `${note.title || "Lecture notes"}.txt`,
+      kind: String(note.filename || "").toLowerCase().endsWith(".pdf") ? "pdf" : "note",
+      content_type: "text/plain",
+      byte_size: Buffer.byteLength(note.excerpt || ""),
+      page_count: note.page_count || null,
+      created_at: note.created_at,
+      source: "AI Voice Assistant",
+      context: "Lecture upload",
+      downloadable: libraryListDownloadable(store, userId, library_id),
+    });
   }
   for (const item of Object.values(store.cases || {})) {
     if (item.user_id !== userId) continue;
-    for (const doc of item.documents || []) rows.push({ id: doc.id, library_id: `case:${item.id}:${doc.id}`, filename: doc.filename, kind: doc.kind, content_type: doc.content_type, byte_size: doc.byte_size || 0, page_count: null, created_at: doc.updated_at || item.updated_at, source: "Clinical case", context: item.title || "", downloadable: false });
+    for (const doc of item.documents || []) {
+      const library_id = `case:${item.id}:${doc.id}`;
+      rows.push({
+        id: doc.id,
+        library_id,
+        filename: doc.filename,
+        kind: doc.kind,
+        content_type: doc.content_type,
+        byte_size: doc.byte_size || 0,
+        page_count: null,
+        created_at: doc.updated_at || item.updated_at,
+        source: "Clinical case",
+        context: item.title || "",
+        downloadable: libraryListDownloadable(store, userId, library_id),
+      });
+    }
   }
   for (const doc of Object.values(store.generated_documents || {})) {
-    if (doc.user_id === userId) rows.push({ ...doc, library_id: `generated:${doc.id}`, source: doc.source || "Generated PDF", downloadable: Boolean(doc.storage_key || doc.content_base64) });
+    if (doc.user_id !== userId) continue;
+    const library_id = `generated:${doc.id}`;
+    rows.push({
+      ...doc,
+      library_id,
+      source: doc.source || "Generated PDF",
+      downloadable: libraryListDownloadable(store, userId, library_id),
+    });
   }
   return rows.sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")));
 }
@@ -1124,6 +1381,195 @@ async function lookupMessageForPin(store, messageId) {
     console.error("study note lookup failed", err.message);
     return null;
   }
+}
+
+async function lookupCommunityChannelMessage(store, channelSlug, messageId) {
+  const id = sanitizeMessageId(messageId);
+  const slug = String(channelSlug || "").trim();
+  if (!id || !slug) return null;
+  const channel = store.channels?.[slug];
+  if (!channel || channel.is_archived) return null;
+
+  const local = (store.channel_messages?.[slug] || []).find((row) => row.id === id);
+  if (local) {
+    return {
+      ...local,
+      channel_slug: local.channel_slug || slug,
+      channel_id: local.channel_id ?? channel.id,
+    };
+  }
+
+  if (!communityDbEnabled()) return null;
+  try {
+    await ensureCommunityDb();
+    const scoped = await getCommunityMessageInChannel(slug, id);
+    if (scoped) return scoped;
+    const row = (await getCommunityMessagesByIds([id]))[0] || null;
+    if (!row) return null;
+    if (row.channel_slug && row.channel_slug !== slug) return null;
+    return row;
+  } catch (err) {
+    console.error("community report message lookup failed", err.message);
+    return null;
+  }
+}
+
+async function handleCommunityReport(req, res) {
+  const user = requireLocalStudent(req, res);
+  if (!user) return;
+  const body = req.body && typeof req.body === "object" ? req.body : {};
+  const channelSlug = String(body.channel_slug || "").trim();
+  const messageId = sanitizeMessageId(body.message_id);
+  const reason = String(body.reason || "").trim();
+  const description = body.description != null ? String(body.description) : "";
+
+  if (!channelSlug || !messageId) {
+    return res.status(400).json({ detail: "channel_slug and message_id are required." });
+  }
+  if (!REPORT_REASONS.has(reason)) {
+    return res.status(400).json({ detail: "Invalid report reason." });
+  }
+
+  const store = await storeForRequest();
+  const channel = store.channels[channelSlug];
+  if (!channel || channel.is_archived) {
+    return res.status(404).json({ detail: "Channel not found." });
+  }
+  ensureMember(store, channel.slug, user.user_id, "member");
+
+  const message = await lookupCommunityChannelMessage(store, channel.slug, messageId);
+  if (!message) {
+    return res.status(404).json({ detail: "Message not found." });
+  }
+
+  const authorId = message.author?.id || message.author_id || message.author?.user_id;
+  if (authorId && authorId === user.user_id) {
+    return res.status(400).json({ detail: "You cannot report your own message." });
+  }
+
+  const result = recordCommunityReport(store, {
+    reporterId: user.user_id,
+    channelSlug: channel.slug,
+    messageId,
+    reason,
+    description,
+  });
+
+  if (result.conflict) {
+    return res.status(409).json({ detail: "You already reported this message." });
+  }
+  if (result.invalid) {
+    return res.status(400).json({ detail: "Invalid report payload." });
+  }
+
+  writeStore(store);
+  try {
+    await flushStore();
+  } catch (err) {
+    console.error("moderation report save failed", err.message);
+    return res.status(503).json({ detail: "Could not save your report. Try again." });
+  }
+
+  return res.status(201).json({
+    report_id: result.report.case_id,
+    status: result.report.status,
+  });
+}
+
+async function handleModerationMe(req, res) {
+  const user = requireLocalStudent(req, res);
+  if (!user) return;
+  const store = await storeForRequest();
+  return res.json(moderationMeForUser(store, user.user_id));
+}
+
+async function handleModerationPreference(req, res) {
+  const user = requireLocalStudent(req, res);
+  if (!user) return;
+  const body = req.body && typeof req.body === "object" ? req.body : {};
+  const kind = String(body.kind || "").trim();
+  const targetId = String(body.target_id || "").trim();
+  const enabled = body.enabled !== false;
+  if (!["block_user", "mute_user", "hide_message"].includes(kind) || !targetId) {
+    return res.status(400).json({ detail: "Invalid moderation preference." });
+  }
+
+  const store = await storeForRequest();
+  if (kind === "block_user" && enabled) {
+    const other = Object.values(store.users).find((row) => row.user_id === targetId);
+    const list = store.blocks[user.user_id] || [];
+    if (other && !list.some((entry) => entry.user_id === other.user_id)) {
+      list.push({
+        user_id: other.user_id,
+        full_name: other.full_name,
+        institution: other.institution,
+        course_year: other.course_year,
+        scope: "global",
+        blocked_at: new Date().toISOString(),
+      });
+      store.blocks[user.user_id] = list;
+    } else if (!other) {
+      list.push({
+        user_id: targetId,
+        full_name: "Student",
+        institution: null,
+        course_year: null,
+        scope: "global",
+        blocked_at: new Date().toISOString(),
+      });
+      store.blocks[user.user_id] = list;
+    }
+  }
+
+  if (!store.moderation_preferences) store.moderation_preferences = {};
+  const prefs = Array.isArray(store.moderation_preferences[user.user_id])
+    ? store.moderation_preferences[user.user_id]
+    : [];
+  const key = `${kind}:${targetId}`;
+  store.moderation_preferences[user.user_id] = [
+    ...prefs.filter((row) => `${row.kind}:${row.target_id}` !== key),
+    ...(enabled ? [{ kind, target_id: targetId }] : []),
+  ];
+  writeStore(store);
+  await flushStore().catch(() => {});
+  return res.json({ ok: true });
+}
+
+async function handleModerationAppeal(req, res) {
+  const user = requireLocalStudent(req, res);
+  if (!user) return;
+  return res.status(201).json({ appeal_id: crypto.randomUUID(), status: "appealed" });
+}
+
+async function handleModerationReview(req, res) {
+  const user = requireLocalStudent(req, res);
+  if (!user) return;
+  return res.json({ status: "under_review" });
+}
+
+function asyncRoute(handler) {
+  return (req, res) => {
+    Promise.resolve(handler(req, res)).catch((err) => {
+      console.error("student route failed", req.method, req.originalUrl || req.url, err);
+      if (!res.headersSent) {
+        res.status(500).json({ detail: "Request failed." });
+      }
+    });
+  };
+}
+
+function mountCommunityModerationRoutes(app) {
+  app.post("/api/student/community/moderation/reports", asyncRoute(handleCommunityReport));
+  app.post("/api/student/community/reports", asyncRoute(handleCommunityReport));
+  app.get("/api/student/community/moderation/me", asyncRoute(handleModerationMe));
+  app.get("/api/student/community/moderation/preferences", (req, res) => {
+    const user = requireLocalStudent(req, res);
+    if (!user) return;
+    return res.json({ tier_floor: "mild" });
+  });
+  app.put("/api/student/community/moderation/preferences", asyncRoute(handleModerationPreference));
+  app.post("/api/student/community/moderation/appeals", asyncRoute(handleModerationAppeal));
+  app.post("/api/student/community/moderation/cases/:caseId/review", asyncRoute(handleModerationReview));
 }
 
 async function applyStudyNotePin(req, res, pinned) {
@@ -1311,7 +1757,7 @@ async function enrichAvaContext(user, message, context, activeFiles = []) {
   const gaps = user.ava_memory?.enabled === false ? [] : (await listAvaMemories(user.user_id)).filter((row) => row.kind === "learning_gap" && row.feedback !== "incorrect");
   const store = ensurePlatformChannels(readStore());
   const activeStudyRefs = activeStudyRefsFromTurns(context?.recentTurns, parseActiveFiles(activeFiles));
-  const studyMaterial = resolveStudyMaterial(store, user.user_id, activeStudyRefs);
+  const studyMaterial = await resolveStudyMaterialAsync(store, user.user_id, activeStudyRefs, message);
   return { ...context, memories, activities, gaps, activeStudyRefs, studyMaterial };
 }
 
@@ -1368,6 +1814,8 @@ export function attachVoiceOrchestratorWs(httpServer) {
 }
 
 export function mountStudentApiRoutes(app) {
+  mountCommunityModerationRoutes(app);
+
   // ---- identity / workspace ----
   app.get("/api/student/me", (req, res) => {
     const user = requireLocalStudent(req, res);
@@ -1418,16 +1866,18 @@ export function mountStudentApiRoutes(app) {
     const user = requireLocalStudent(req, res);
     if (!user) return;
     const store = ensurePlatformChannels(readStore());
-    const [source, id] = String(req.params.libraryId).split(":", 2);
-    const doc = source === "analyser" ? store.documents?.[id] : source === "library" ? store.file_library?.[id] : source === "generated" ? store.generated_documents?.[id] : null;
-    if (!doc || doc.user_id !== user.user_id) return res.status(404).json({ detail: "Document not found" });
+  let libraryId = req.params.libraryId;
     try {
-      const data = readAnalyserStored(doc);
-      res.setHeader("Content-Type", doc.content_type || "application/octet-stream");
-      res.setHeader("Content-Disposition", `inline; filename="${encodeURIComponent(doc.filename || "document")}"`);
+      const { data, contentType, filename } = readStudentLibraryFile(store, user.user_id, libraryId);
+      res.setHeader("Content-Type", contentType || "application/octet-stream");
+      res.setHeader("Content-Disposition", `inline; filename="${encodeURIComponent(filename || "document")}"`);
+      res.setHeader("Cache-Control", "private, max-age=60");
       return res.send(data);
-    } catch {
-      return res.status(404).json({ detail: "Document file is unavailable" });
+    } catch (err) {
+      return res.status(err.statusCode || 404).json({
+        detail:
+          "Document file is unavailable. Re-upload the file if it was saved before persistent storage was enabled.",
+      });
     }
   });
 
@@ -1759,6 +2209,16 @@ export function mountStudentApiRoutes(app) {
     const store = ensurePlatformChannels(readStore());
     const name = String(req.body?.name || "").trim();
     if (!name) return res.status(400).json({ detail: "Name required" });
+    const norm = normalizeSpecialtyName(name);
+    for (const existing of Object.values(store.channels)) {
+      if (
+        existing.kind === "specialty" &&
+        !existing.is_archived &&
+        normalizeSpecialtyName(existing.name) === norm
+      ) {
+        return res.status(409).json({ detail: "A specialty room with this name already exists." });
+      }
+    }
     const slug = slugify(name);
     const channel = {
       id: crypto.randomUUID(),
@@ -1904,18 +2364,6 @@ export function mountStudentApiRoutes(app) {
     store.channel_messages[req.params.slug] = list.filter((m) => m.id !== req.params.messageId);
     writeStore(store);
     return res.json({ ok: true });
-  });
-
-  app.get("/api/student/community/moderation/me", (req, res) => {
-    const user = requireLocalStudent(req, res);
-    if (!user) return;
-    return res.json({ reports: [], violations: [], restrictions: [], active_points: 0 });
-  });
-
-  app.get("/api/student/community/moderation/preferences", (req, res) => {
-    const user = requireLocalStudent(req, res);
-    if (!user) return;
-    return res.json({ tier_floor: "mild" });
   });
 
   // ---- direct messages ----
@@ -2146,6 +2594,31 @@ export function mountStudentApiRoutes(app) {
   app.post("/api/student/messages/:threadId/receipts", (req, res) => {
     const user = requireLocalStudent(req, res);
     if (!user) return;
+    const store = ensurePlatformChannels(readStore());
+    const thread = store.direct_threads[req.params.threadId];
+    if (!thread || !thread.member_ids.includes(user.user_id)) {
+      return res.status(404).json({ detail: "Thread not found" });
+    }
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const messages = store.direct_messages[thread.id] || [];
+    const readIds = Array.isArray(body.read_ids) ? body.read_ids.map((id) => String(id || "").trim()).filter(Boolean) : [];
+    const now = new Date().toISOString();
+    for (const messageId of readIds) {
+      const row = messages.find((entry) => entry.id === messageId);
+      if (!row || row.author?.id === user.user_id || row.author?.user_id === user.user_id) continue;
+      row.read_at = now;
+      if (!row.delivered_at) row.delivered_at = now;
+    }
+    const deliveredThrough = String(body.delivered_through || "").trim();
+    if (deliveredThrough) {
+      let markDelivered = false;
+      for (const row of messages) {
+        if (row.author?.id === user.user_id || row.author?.user_id === user.user_id) continue;
+        if (!markDelivered && row.id === deliveredThrough) markDelivered = true;
+        if (markDelivered && !row.delivered_at) row.delivered_at = now;
+      }
+    }
+    writeStore(store);
     return res.json({ ok: true });
   });
 
@@ -2486,9 +2959,15 @@ export function mountStudentApiRoutes(app) {
     const doc = store.documents[req.params.documentId];
     if (!doc || doc.user_id !== user.user_id) return res.status(404).json({ detail: "Document not found" });
     try {
-      const data = readAnalyserStored(doc);
-      res.setHeader("Content-Type", doc.content_type || "application/octet-stream");
-      res.setHeader("Content-Disposition", `inline; filename="${encodeURIComponent(doc.filename || "document")}"`);
+      const data = readDocumentBytes(doc);
+      const usedText = !storedFileDownloadable(doc) && String(doc.extracted_text || "").trim();
+      let filename = doc.filename || "document";
+      if (usedText && /\.pdf$/i.test(filename)) filename = filename.replace(/\.pdf$/i, ".txt");
+      res.setHeader(
+        "Content-Type",
+        usedText ? "text/plain; charset=utf-8" : (doc.content_type || "application/octet-stream"),
+      );
+      res.setHeader("Content-Disposition", `inline; filename="${encodeURIComponent(filename)}"`);
       res.setHeader("Cache-Control", "private, max-age=60");
       return res.send(data);
     } catch (err) {
@@ -3728,7 +4207,7 @@ export function mountStudentApiRoutes(app) {
   });
 
   function lectureNoteForClient(note) {
-    const raw = String(note?.processed_text || note?.excerpt || "");
+    const raw = String(note?.processed_text || note?.source_text || note?.excerpt || "");
     if (!looksLikeBinaryLeakInText(raw)) return note;
     return {
       ...note,
@@ -3742,14 +4221,27 @@ export function mountStudentApiRoutes(app) {
     };
   }
 
-  app.get("/api/student/assistant/notes", (req, res) => {
+  app.get("/api/student/assistant/notes", async (req, res) => {
     const user = requireLocalStudent(req, res);
     if (!user) return;
     const store = ensurePlatformChannels(readStore());
-    const notes = Object.values(store.lecture_notes)
-      .filter((n) => n.user_id === user.user_id)
-      .map(lectureNoteForClient);
-    return res.json({ notes });
+    const notes = await listUserLectureNotes(store, user.user_id);
+    writeStore(store);
+    return res.json({
+      notes: notes.map((note) => lectureNoteForClient(serializeLectureNote(note, { includeText: false }))),
+    });
+  });
+
+  app.get("/api/student/assistant/notes/:noteId", async (req, res) => {
+    const user = requireLocalStudent(req, res);
+    if (!user) return;
+    const store = ensurePlatformChannels(readStore());
+    const note = await loadLectureNote(store, user.user_id, req.params.noteId);
+    if (!note) {
+      return res.status(404).json({ detail: "Lecture notes not found." });
+    }
+    writeStore(store);
+    return res.json(lectureNoteForClient(serializeLectureNote(note, { includeText: true })));
   });
 
   app.post("/api/student/assistant/notes", async (req, res) => {
@@ -3758,7 +4250,7 @@ export function mountStudentApiRoutes(app) {
     try {
       const type = String(req.headers["content-type"] || "");
       if (!type.includes("multipart/form-data")) {
-        return res.status(400).json({ detail: "Upload a lecture PDF or text file." });
+        return res.status(400).json({ detail: "Upload a lecture audio, video, PDF, or text file." });
       }
       const upload = await readMultipartUpload(req);
       if (!upload.file?.data?.length) {
@@ -3768,6 +4260,7 @@ export function mountStudentApiRoutes(app) {
       const kind = validateLectureUpload(filename, upload.file.data, upload.file.contentType);
       const title = filename.replace(/\.[^.]+$/, "") || "Lecture notes";
       const chat = createOpenaiChatClient(openaiChatConfig());
+      const isMedia = kind === "audio" || kind === "video";
       const processed = await processLectureUpload({
         kind,
         data: upload.file.data,
@@ -3775,14 +4268,17 @@ export function mountStudentApiRoutes(app) {
         title,
         openaiChat: chat,
         contentType: upload.file.contentType,
+        deferStudyPackage: !isMedia,
       });
       const note = {
         id: crypto.randomUUID(),
         user_id: user.user_id,
-        title,
-        source_kind: "upload",
-        filename,
         created_at: new Date().toISOString(),
+        filename,
+        title,
+        source_kind: kind,
+        source_text: processed.processed_text,
+        library_document_id: null,
         page_count: processed.page_count,
         processed_text: processed.processed_text,
         excerpt: processed.excerpt,
@@ -3794,29 +4290,104 @@ export function mountStudentApiRoutes(app) {
         notes: processed.notes,
       };
       const store = ensurePlatformChannels(readStore());
-      const libraryDocument = saveLibraryUpload(store, user, upload.file, "AI Voice Assistant", "Lecture upload");
-      note.library_document_id = libraryDocument?.id || null;
-      store.lecture_notes[note.id] = note;
+      if (!isMedia && upload.file.data.length <= 8 * 1024 * 1024) {
+        const libraryDocument = saveLibraryUpload(store, user, upload.file, "AI Voice Assistant", "Lecture upload");
+        note.library_document_id = libraryDocument?.id || null;
+      }
+      await persistLectureNote(store, note);
       writeStore(store);
       try {
         await flushStore();
       } catch (err) {
-        console.error("lecture note save failed", err.message);
-        return res.status(503).json({ detail: "Lecture notes could not be saved." });
+        console.error("lecture account stub persist warning", err.message);
+        // Full note is already in student_lecture_notes when Postgres is enabled.
+        if (!communityDbEnabled()) {
+          throw Object.assign(
+            new Error(`Lecture notes could not be saved: ${err.message}`.slice(0, 280)),
+            { statusCode: 503 },
+          );
+        }
       }
-      return res.status(201).json(lectureNoteForClient(note));
+      const clientPayload = lectureNoteForClient(serializeLectureNote(note, { includeText: true }));
+      if (processed.processing?.enrichment_pending) {
+        const userId = user.user_id;
+        const noteId = note.id;
+        setImmediate(() => {
+          void (async () => {
+            try {
+              const bgStore = ensurePlatformChannels(readStore());
+              const row = await loadLectureNote(bgStore, userId, noteId);
+              if (!row?.processing?.enrichment_pending) return;
+              const enriched = await enrichLectureNoteFromText(row, chat);
+              Object.assign(row, enriched);
+              row.processing = { ...row.processing, enrichment_pending: false };
+              await persistLectureNote(bgStore, row);
+              writeStore(bgStore);
+              await flushStore();
+            } catch (err) {
+              console.error("lecture note background enrichment failed", err.message);
+            }
+          })();
+        });
+      }
+      return res.status(201).json(clientPayload);
     } catch (err) {
       console.error("lecture note upload failed", err.message);
       return res.status(err.statusCode || 500).json({ detail: err.message || "Lecture upload failed." });
     }
   });
 
-  app.delete("/api/student/assistant/notes/:noteId", (req, res) => {
+  app.post("/api/student/assistant/notes/:noteId/regenerate", async (req, res) => {
     const user = requireLocalStudent(req, res);
     if (!user) return;
     const store = ensurePlatformChannels(readStore());
-    delete store.lecture_notes[req.params.noteId];
+    const row = await loadLectureNote(store, user.user_id, req.params.noteId);
+    if (!row) {
+      return res.status(404).json({ detail: "Lecture notes not found." });
+    }
+    row.notes = row.notes || { title: row.title, topics: [] };
+    const section = String(req.body?.section || "summary").toLowerCase();
+    const source = String(row.source_text || row.excerpt || "").trim();
+    if (!source) {
+      return res.status(422).json({ detail: "This lecture has no transcript." });
+    }
+    try {
+      if (section === "topics") {
+        const structured = await structureTopics(source, row.title);
+        const enriched = await enrichNotes(source, structured);
+        row.notes = { ...structured, ...enriched };
+        Object.assign(row, enriched);
+      } else if (section === "notes" || section === "detailed" || section === "detailed_notes") {
+        const enriched = await enrichNotes(source, row.notes || { title: row.title, topics: [] });
+        Object.assign(row.notes, enriched);
+        Object.assign(row, enriched);
+      } else if (section === "questions" || section === "practice" || section === "practice_questions") {
+        const enriched = await enrichNotes(source, row.notes || { title: row.title, topics: [] });
+        row.practice_questions = enriched.practice_questions;
+        row.notes.practice_questions = enriched.practice_questions;
+      } else {
+        const enriched = await enrichNotes(source, row.notes || { title: row.title, topics: [] });
+        row.short_summary = enriched.short_summary;
+        row.notes.short_summary = enriched.short_summary;
+      }
+      row.assistant_text = lectureStudyBrief(row);
+      await persistLectureNote(store, row);
+      writeStore(store);
+      await flushStore().catch((err) => console.error("lecture regenerate persist warning", err.message));
+      return res.json(serializeLectureNote(row, { includeText: true }));
+    } catch (err) {
+      console.error("lecture regenerate failed", err.message);
+      return res.status(502).json({ detail: err.message || "Could not regenerate lecture notes." });
+    }
+  });
+
+  app.delete("/api/student/assistant/notes/:noteId", async (req, res) => {
+    const user = requireLocalStudent(req, res);
+    if (!user) return;
+    const store = ensurePlatformChannels(readStore());
+    await removeLectureNote(store, user.user_id, req.params.noteId);
     writeStore(store);
+    void flushStore().catch((err) => console.error("lecture delete persist warning", err.message));
     return res.json({ ok: true });
   });
 

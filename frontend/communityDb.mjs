@@ -170,6 +170,24 @@ export async function getCommunityMessagesByIds(ids) {
   return result.rows.map(rowToMessage);
 }
 
+export async function getCommunityMessageInChannel(slug, messageId) {
+  const db = getPool();
+  if (!db) return null;
+  const id = String(messageId || "").trim();
+  const channelSlug = String(slug || "").trim();
+  if (!id || !channelSlug) return null;
+  await ensureCommunityDb();
+  const result = await db.query(
+    `SELECT id, channel_slug, author_id, author_name, author_institution, author_course_year, body, created_at
+     FROM student_community_messages
+     WHERE channel_slug = $1 AND id::text = $2
+     LIMIT 1`,
+    [channelSlug, id],
+  );
+  const row = result.rows[0];
+  return row ? rowToMessage(row) : null;
+}
+
 export async function listCommunityActivityDayKeys(userId) {
   const db = getPool();
   if (!db) return [];
@@ -185,6 +203,99 @@ export async function listCommunityActivityDayKeys(userId) {
     if (day instanceof Date) return day.toISOString().slice(0, 10);
     return String(day).slice(0, 10);
   });
+}
+
+let lectureNotesReady;
+
+export async function ensureLectureNotesDb() {
+  const db = getPool();
+  if (!db) return false;
+  if (!lectureNotesReady) {
+    lectureNotesReady = db.query(`
+      CREATE TABLE IF NOT EXISTS student_lecture_notes (
+        id text PRIMARY KEY,
+        user_id text NOT NULL,
+        note jsonb NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX IF NOT EXISTS student_lecture_notes_user_id_idx ON student_lecture_notes (user_id, created_at DESC);
+    `);
+  }
+  await lectureNotesReady;
+  return true;
+}
+
+export async function saveLectureNoteRow(note) {
+  const db = getPool();
+  if (!note?.id || !note?.user_id) {
+    throw Object.assign(new Error("Lecture note is missing id or user_id."), { statusCode: 500 });
+  }
+  if (!db) {
+    throw Object.assign(new Error("Database is not configured on the server."), { statusCode: 503 });
+  }
+  await ensureLectureNotesDb();
+  const created = note.created_at || new Date().toISOString();
+  try {
+    await db.query(
+      `INSERT INTO student_lecture_notes (id, user_id, note, created_at, updated_at)
+       VALUES ($1, $2, $3::jsonb, $4::timestamptz, now())
+       ON CONFLICT (id) DO UPDATE
+       SET note = EXCLUDED.note, updated_at = now()`,
+      [String(note.id), String(note.user_id), JSON.stringify(note), created],
+    );
+  } catch (err) {
+    console.error("saveLectureNoteRow failed", err.message);
+    throw Object.assign(new Error(`Database save failed: ${err.message}`.slice(0, 240)), {
+      statusCode: 503,
+      cause: err,
+    });
+  }
+  return true;
+}
+
+export async function getLectureNoteRow(noteId, userId) {
+  const db = getPool();
+  const id = String(noteId || "").trim();
+  const uid = String(userId || "").trim();
+  if (!db || !id || !uid) return null;
+  await ensureLectureNotesDb();
+  const result = await db.query(
+    `SELECT note FROM student_lecture_notes WHERE id = $1 AND user_id = $2 LIMIT 1`,
+    [id, uid],
+  );
+  const row = result.rows[0]?.note;
+  return row && typeof row === "object" ? row : null;
+}
+
+export async function listLectureNoteRows(userId, { limit = 40 } = {}) {
+  const db = getPool();
+  const uid = String(userId || "").trim();
+  if (!db || !uid) return [];
+  await ensureLectureNotesDb();
+  const result = await db.query(
+    `SELECT note FROM student_lecture_notes
+     WHERE user_id = $1
+     ORDER BY created_at DESC
+     LIMIT $2`,
+    [uid, Math.min(Math.max(limit, 1), 100)],
+  );
+  return result.rows
+    .map((row) => (row.note && typeof row.note === "object" ? row.note : null))
+    .filter(Boolean);
+}
+
+export async function deleteLectureNoteRow(noteId, userId) {
+  const db = getPool();
+  const id = String(noteId || "").trim();
+  const uid = String(userId || "").trim();
+  if (!db || !id || !uid) return false;
+  await ensureLectureNotesDb();
+  const result = await db.query(
+    `DELETE FROM student_lecture_notes WHERE id = $1 AND user_id = $2`,
+    [id, uid],
+  );
+  return (result.rowCount || 0) > 0;
 }
 
 function rowToMessage(row) {

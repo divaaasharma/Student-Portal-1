@@ -28,13 +28,17 @@ const STUDY_SYSTEM =
   "optional ## Clinical context, ## Key takeaways & exam points, and ## Supporting excerpts from your document with quoted visible text. " +
   "Use plain language, explain jargon in parentheses, and avoid copying long unstructured paragraphs from the source.";
 
-function uploadRoot() {
-  const candidates = [
+function uploadRootCandidates() {
+  return [
     process.env.STUDENT_ANALYSER_UPLOAD_DIR,
     process.env.STUDENT_DATA_DIR ? path.join(process.env.STUDENT_DATA_DIR, "analyser") : null,
     path.join(process.cwd(), ".data", "analyser"),
     path.join("/tmp", "dkai-analyser"),
-  ].filter(Boolean);
+  ].filter(Boolean).map((candidate) => path.resolve(candidate));
+}
+
+function uploadRoot() {
+  const candidates = uploadRootCandidates();
   let lastErr = null;
   for (const candidate of candidates) {
     try {
@@ -206,22 +210,60 @@ export function storeAnalyserFile(data, ownerId, safeName) {
 }
 
 export function readAnalyserStored(doc) {
-  if (doc?.storage_backend === "inline" || doc?.content_base64) {
-    return Buffer.from(String(doc.content_base64 || ""), "base64");
-  }
-  const storageKey = doc?.storage_key;
-  if (!storageKey || storageKey.includes("..") || path.isAbsolute(storageKey)) {
+  if (!doc) {
     const err = new Error("Document not found");
     err.statusCode = 404;
     throw err;
   }
-  const full = path.join(uploadRoot(), storageKey);
-  if (!fs.existsSync(full)) {
-    const err = new Error("Document not found");
-    err.statusCode = 404;
-    throw err;
+  if (doc.storage_backend === "inline" || doc.content_base64) {
+    const inline = Buffer.from(String(doc.content_base64 || ""), "base64");
+    if (inline.length) return inline;
   }
-  return fs.readFileSync(full);
+  const storageKey = doc.storage_key;
+  if (storageKey && !storageKey.includes("..") && !path.isAbsolute(storageKey)) {
+    for (const root of uploadRootCandidates()) {
+      const full = path.join(root, storageKey);
+      if (fs.existsSync(full)) return fs.readFileSync(full);
+    }
+  }
+  const err = new Error("Document not found");
+  err.statusCode = 404;
+  throw err;
+}
+
+export function readDocumentBytes(doc) {
+  try {
+    const data = readAnalyserStored(doc);
+    if (data?.length) return data;
+  } catch {
+    // Fall back to extracted text when the binary blob is missing (e.g. after redeploy).
+  }
+  const text = String(doc?.extracted_text || "").trim();
+  if (text) return Buffer.from(text, "utf8");
+  const err = new Error("Document not found");
+  err.statusCode = 404;
+  throw err;
+}
+
+export function documentHasOpenableContent(doc) {
+  if (!doc) return false;
+  if (storedFileDownloadable(doc)) return true;
+  if (String(doc.extracted_text || "").trim()) return true;
+  return Number(doc.byte_size) > 0;
+}
+
+export function storedFileDownloadable(doc) {
+  if (!doc) return false;
+  if (doc.storage_backend === "inline" || doc.content_base64) {
+    try {
+      return Buffer.from(String(doc.content_base64 || ""), "base64").length > 0;
+    } catch {
+      return false;
+    }
+  }
+  const storageKey = doc.storage_key;
+  if (!storageKey || storageKey.includes("..") || path.isAbsolute(storageKey)) return false;
+  return uploadRootCandidates().some((root) => fs.existsSync(path.join(root, storageKey)));
 }
 
 export function deleteAnalyserStored(doc) {
@@ -311,7 +353,7 @@ export function serializeMessage(message) {
   };
 }
 
-async function openaiChat({ system, userContent, temperature = 0.2, max_tokens = 1200 }) {
+async function openaiChat({ system, userContent, temperature = 0.2, max_tokens = 520 }) {
   const key = (process.env.OPENAI_API_KEY || process.env.LLM_API_KEY || "").trim();
   const base = (process.env.OPENAI_BASE_URL || process.env.LLM_BASE_URL || "https://api.openai.com/v1").replace(/\/$/, "");
   const model = process.env.OPENAI_MODEL || process.env.LLM_MODEL || "gpt-4o-mini";

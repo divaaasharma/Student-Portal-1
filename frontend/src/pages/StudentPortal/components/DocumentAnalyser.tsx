@@ -100,6 +100,24 @@ function parseOverview(markdown: string): OverviewParts {
   return { summary, findings, concepts, raw: markdown };
 }
 
+function sliceFromCachedOverview(markdown: string, prompt: string): string | null {
+  const trimmed = prompt.trim();
+  if (!markdown.trim() || trimmed.startsWith(SIMPLE_EXPLANATION_MARKER) || isOverviewQuestion(trimmed)) {
+    return null;
+  }
+  const parts = parseOverview(markdown);
+  if (trimmed.startsWith("Summarize the selected sources")) {
+    return parts.summary.trim() || null;
+  }
+  if (/key findings/i.test(trimmed)) {
+    return parts.findings.trim() || null;
+  }
+  if (/important concepts/i.test(trimmed)) {
+    return parts.concepts.trim() || null;
+  }
+  return null;
+}
+
 function pdfSrc(url: string, page: number, zoom: PreviewZoom): string {
   const zoomParam = zoom === "fit" ? "page-width" : String(zoom);
   return `${url}#toolbar=0&navpanes=0&page=${page}&zoom=${zoomParam}`;
@@ -168,6 +186,7 @@ const DocumentAnalyser: React.FC = () => {
   const askRef = useRef<HTMLTextAreaElement>(null);
   const seeded = useRef(false);
   const threadRef = useRef<HTMLDivElement>(null);
+  const overviewMarkdownByDoc = useRef<Map<string, string>>(new Map());
 
   const overviewDoc = documents.find((document) => document.id === overviewId) ?? null;
   const selectedDocs = useMemo(
@@ -267,6 +286,7 @@ const DocumentAnalyser: React.FC = () => {
           setOverviewError("A summary could not be generated for this document.");
           return;
         }
+        overviewMarkdownByDoc.current.set(overviewId, answer);
         setOverview(parseOverview(answer));
       } catch (err) {
         if (active) setOverviewError(errorText(err, "A summary could not be generated for this document."));
@@ -404,6 +424,24 @@ const DocumentAnalyser: React.FC = () => {
       );
       return;
     }
+    if (selectedDocs.length === 1) {
+      const docId = selectedDocs[0].id;
+      const cached =
+        overviewMarkdownByDoc.current.get(docId) ??
+        (overviewId === docId && overview?.raw ? overview.raw : null);
+      const sliced = cached ? sliceFromCachedOverview(cached, trimmed) : null;
+      if (sliced) {
+        setError(null);
+        const stamp = new Date().toISOString();
+        setTurns((current) => [
+          ...current,
+          { id: `local-${Date.now()}-u`, role: "user", body: trimmed, created_at: stamp },
+          { id: `local-${Date.now()}-a`, role: "assistant", body: sliced, created_at: stamp },
+        ]);
+        setQuestion("");
+        return;
+      }
+    }
     setBusy(true);
     setError(null);
     const userTurn: ChatTurn = {
@@ -428,6 +466,12 @@ const DocumentAnalyser: React.FC = () => {
           ...row.answer!,
           sourceName: selectedDocs.length > 1 ? row.document.filename : undefined,
         }));
+      for (const row of replies) {
+        const body = row.answer?.body;
+        if (body?.includes("## Summary")) {
+          overviewMarkdownByDoc.current.set(row.document.id, body);
+        }
+      }
       if (assistantTurns.length === 0) {
         setError("The document assistant returned an empty answer.");
       }
@@ -485,8 +529,8 @@ const DocumentAnalyser: React.FC = () => {
           </button>
         </div>
         {documents.length > 0 && (
-          <label className="mx-3 mb-1 flex items-center gap-2 rounded-lg px-2 py-1.5 text-xs font-semibold text-[var(--sp-ink-soft)]">
-            <input type="checkbox" checked={allSelected} onChange={toggleAll} className="h-4 w-4 accent-[var(--sp-action)]" />
+          <label className="mx-2 mb-1 flex items-center gap-2 rounded-xl px-2 py-1.5 text-xs font-semibold text-[var(--sp-ink-soft)]">
+            <input type="checkbox" checked={allSelected} onChange={toggleAll} className="h-4 w-4 shrink-0 accent-[var(--sp-action)]" />
             Select all sources
           </label>
         )}

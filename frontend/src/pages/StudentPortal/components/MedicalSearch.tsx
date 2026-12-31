@@ -49,63 +49,59 @@ const MedicalSearch: React.FC = () => {
   };
 
   return (
-    <section className="space-y-4">
-      <div className={`${card} p-5 sm:p-8`}>
-        <div className="mx-auto max-w-2xl text-center">
-          <p className="text-xs font-bold uppercase tracking-[0.14em] text-[var(--sp-action)]">AI Medical Research</p>
-          <h2 className="mt-2 text-2xl font-semibold text-[var(--sp-ink)]">Evidence-based study search</h2>
-          <p className="mt-3 inline-flex items-center gap-2 rounded-full bg-[var(--sp-action-soft)] px-3 py-1 text-xs font-semibold text-[var(--sp-action-soft-ink)]">
-            <ShieldCheck size={14} />
-            Grounded in PubMed, NIH, WHO, CDC, and peer-reviewed guidelines
-          </p>
-          <p className="mt-3 text-sm leading-6 text-[var(--sp-ink-soft)]">{DISCLAIMER}</p>
-        </div>
-        <form
-          className="mx-auto mt-5 flex max-w-2xl flex-col gap-2 sm:flex-row"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void submit(query);
-          }}
+    <section className={`${card} p-5 sm:p-6`}>
+      <p className="text-xs font-bold uppercase tracking-[0.14em] text-[var(--sp-action)]">AI Medical Research</p>
+      <h2 className="mt-2 text-2xl font-semibold text-[var(--sp-ink)]">Evidence-based study search</h2>
+      <p className="mt-3 inline-flex max-w-full items-center gap-2 rounded-full bg-[var(--sp-indigo-soft,var(--sp-action-soft))] px-3 py-1.5 text-xs font-semibold leading-snug text-[var(--sp-indigo,var(--sp-action))]">
+        <ShieldCheck size={14} className="shrink-0" />
+        Grounded in PubMed, NIH, WHO, CDC, and peer-reviewed guidelines
+      </p>
+      <p className="mt-3 text-sm leading-6 text-[var(--sp-ink-soft)]">{DISCLAIMER}</p>
+      <form
+        className="mt-4 flex flex-col gap-2"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void submit(query);
+        }}
+      >
+        <label className="relative block min-w-0">
+          <span className="sr-only">Medical question</span>
+          <Search size={18} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[var(--sp-ink-soft)]" />
+          <input
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            maxLength={1000}
+            placeholder="Ask a medical or healthcare question"
+            className="w-full rounded-xl border border-[var(--sp-line)] bg-[var(--sp-surface)] py-2.5 pl-10 pr-3 text-base text-[var(--sp-ink)] outline-none focus:border-[var(--sp-action)]"
+          />
+        </label>
+        <button
+          type="submit"
+          disabled={busy || !query.trim()}
+          className="w-full rounded-xl bg-[var(--sp-action)] px-5 py-2.5 text-base font-semibold text-[var(--sp-action-ink)] disabled:opacity-50"
         >
-          <label className="relative min-w-0 flex-1">
-            <span className="sr-only">Medical question</span>
-            <Search size={18} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[var(--sp-ink-soft)]" />
-            <input
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              maxLength={1000}
-              placeholder="Ask a medical or healthcare question"
-              className="w-full rounded-xl border border-[var(--sp-line)] bg-[var(--sp-surface)] py-2.5 pl-10 pr-3 text-base text-[var(--sp-ink)] outline-none"
-            />
-          </label>
+          {busy ? "Searching…" : "Search"}
+        </button>
+      </form>
+      <div className="mt-3 flex flex-col gap-2">
+        {SAMPLES.map((sample) => (
           <button
-            type="submit"
-            disabled={busy || !query.trim()}
-            className="rounded-xl bg-[var(--sp-action)] px-5 py-2.5 text-base font-semibold text-[var(--sp-action-ink)] disabled:opacity-50"
+            key={sample}
+            type="button"
+            disabled={busy}
+            className="rounded-xl border border-[var(--sp-line)] bg-[var(--sp-bg)] px-3 py-3 text-left text-sm font-semibold leading-snug text-[var(--sp-ink)] hover:bg-[var(--sp-action-soft)] disabled:opacity-50"
+            onClick={() => void submit(sample)}
           >
-            {busy ? "Searching…" : "Search"}
+            {sample}
           </button>
-        </form>
-        <div className="mx-auto mt-4 flex max-w-2xl flex-col gap-2">
-          {SAMPLES.map((sample) => (
-            <button
-              key={sample}
-              type="button"
-              disabled={busy}
-              className="rounded-xl bg-[var(--sp-bg)] px-3 py-2 text-left text-sm font-medium text-[var(--sp-ink)] hover:bg-[var(--sp-action-soft)] disabled:opacity-50"
-              onClick={() => void submit(sample)}
-            >
-              {sample}
-            </button>
-          ))}
-        </div>
-        {error && <p className="mx-auto mt-3 max-w-2xl text-sm text-[var(--sp-ink-soft)]">{error}</p>}
+        ))}
       </div>
+      {error && <p className="mt-3 text-sm text-[var(--sp-ink-soft)]">{error}</p>}
 
       {result && !result.accepted && (
         <div
           role="status"
-          className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm leading-6 text-amber-950"
+          className="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm leading-6 text-amber-950"
         >
           <p className="font-semibold">Medical questions only</p>
           <p className="mt-1">{result.notice}</p>
@@ -113,48 +109,51 @@ const MedicalSearch: React.FC = () => {
       )}
 
       {result?.accepted && result.notice && (
-        <p className="rounded-2xl border border-[var(--sp-line)] bg-[var(--sp-surface)] px-4 py-3 text-sm text-[var(--sp-ink-soft)]">
+        <p className="mt-3 rounded-xl border border-[var(--sp-line)] bg-[var(--sp-bg)] px-4 py-3 text-sm text-[var(--sp-ink-soft)]">
           {result.notice}
         </p>
       )}
 
       {result?.accepted && result.answers.length > 0 && (
-        <ol className="space-y-3">
+        <ol className="mt-3 space-y-3">
           {result.answers.map((answer, index) => {
             const isPubMed = /pubmed\.ncbi\.nlm\.nih\.gov/i.test(answer.source.url);
             const pmid = answer.source.url.match(/pubmed\.ncbi\.nlm\.nih\.gov\/(\d+)/i)?.[1];
             return (
-            <li key={`${answer.source.url}-${index}`} className={`${card} p-4 sm:p-5`}>
-              <div className="flex items-start gap-3">
-                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--sp-action)] text-sm font-bold text-white">
-                  {index + 1}
-                </span>
-                <div className="min-w-0 flex-1">
-                  <p className="text-sm font-semibold leading-6 text-[var(--sp-ink)]">{answer.point}</p>
-                  <div className="mt-3 flex flex-wrap items-center gap-2">
-                    {isPubMed && (
-                      <span className="rounded-full bg-[var(--sp-action)] px-2 py-0.5 text-xs font-bold uppercase tracking-wide text-white">
-                        PubMed{pmid ? ` ${pmid}` : ""}
-                      </span>
-                    )}
-                    {answer.source.published && (
-                      <span className="rounded-full bg-[var(--sp-bg)] px-2 py-0.5 text-xs font-semibold text-[var(--sp-ink-soft)]">
-                        {answer.source.published}
-                      </span>
-                    )}
-                    <a
-                      href={answer.source.url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex max-w-full items-center gap-1 rounded-full bg-[var(--sp-action-soft)] px-3 py-1 text-sm font-semibold text-[var(--sp-action)]"
-                    >
-                      <span className="truncate">{answer.source.title}</span>
-                      <ExternalLink size={14} className="shrink-0" />
-                    </a>
+              <li
+                key={`${answer.source.url}-${index}`}
+                className="rounded-xl border border-[var(--sp-line)] bg-[var(--sp-bg)] p-4"
+              >
+                <div className="flex items-start gap-3">
+                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[var(--sp-action)] text-xs font-bold text-white">
+                    {index + 1}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm font-semibold leading-6 text-[var(--sp-ink)]">{answer.point}</p>
+                    <div className="mt-2 flex flex-wrap items-center gap-2">
+                      {isPubMed && (
+                        <span className="rounded-full bg-[var(--sp-action)] px-2 py-0.5 text-xs font-bold uppercase tracking-wide text-white">
+                          PubMed{pmid ? ` ${pmid}` : ""}
+                        </span>
+                      )}
+                      {answer.source.published && (
+                        <span className="rounded-full bg-[var(--sp-surface)] px-2 py-0.5 text-xs font-semibold text-[var(--sp-ink-soft)]">
+                          {answer.source.published}
+                        </span>
+                      )}
+                      <a
+                        href={answer.source.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex max-w-full items-center gap-1 text-sm font-semibold text-[var(--sp-action)]"
+                      >
+                        <span className="truncate underline">{answer.source.title}</span>
+                        <ExternalLink size={14} className="shrink-0" />
+                      </a>
+                    </div>
                   </div>
                 </div>
-              </div>
-            </li>
+              </li>
             );
           })}
         </ol>

@@ -5,10 +5,11 @@
 import { looksLikeBinaryLeakInText } from "./avaContentGuard.mjs";
 import { pageLabelForChunk } from "./lecturePages.mjs";
 import { normalizeExtractedDocumentText, normalizeForQuoteMatch } from "./documentTextNormalize.mjs";
+import { isLabReportFollowUpQuestion } from "./studyMaterial.mjs";
 
-const CHUNK_CHARS = 900;
-const CHUNK_OVERLAP = 140;
-const TOP_K = 5;
+const CHUNK_CHARS = 780;
+const CHUNK_OVERLAP = 120;
+const TOP_K = 3;
 const MIN_BEST_SCORE = 0.08;
 const MIN_HIT_SCORE = 0.1;
 
@@ -28,16 +29,25 @@ export const STUDENT_SIMPLE_MARKER = "[[STUDENT_SIMPLE_EXPLANATION]]";
 
 const CLAIM_BASE =
   "You answer medical study questions using ONLY the numbered source chunks. " +
-  "Return one JSON object and nothing else. Shape: {\"claims\":[{\"text\":\"...\",\"source_index\":1,\"quote\":\"...\"}]}. " +
+  'Return one JSON object and nothing else. Shape: {"claims":[{"text":"...","source_index":1,"quote":"...","term":"...","plain":"...","clinical":"...","exam":"..."}]}. ' +
   "Rules: source_index matches a chunk number. quote MUST be copied exactly from that chunk (contiguous words). " +
-  "text must be a clear, student-friendly explanation supported only by quote — never add facts beyond the quote. " +
-  "Use short sentences, not dense paragraphs. When you use a medical term, add a brief plain-English gloss in parentheses if the chunk supports it. " +
-  "Optional fields on each claim (only when supported by the quote): \"term\" (jargon label), \"plain\" (simple meaning), \"clinical\" (one-line clinical relevance), \"exam\" (exam pearl). " +
-  "At most 5 claims. No duplicate ideas. If chunks do not contain the answer, return {\"claims\":[]}.";
+  "Never add facts beyond the quote. Use short sentences. " +
+  "text = one precise study sentence. plain = simpler explanation in different words (not a copy of text). " +
+  "exam = one distinct high-yield board/USMLE-style pearl (not a copy of text or plain). " +
+  "term = main medical term when present. clinical = one-line why it matters clinically when supported. " +
+  "Each field must add new information. At most 4 claims. No duplicate ideas. If chunks do not contain the answer, return {\"claims\":[]}.";
 
 const CLAIM_SYSTEM = `${CLAIM_BASE} Write for a typical clinical-year medical student.`;
 
-const CLAIM_SYSTEM_SIMPLE = `${CLAIM_BASE} Write in very simple language for a junior medical student: everyday words, short sentences, immediate term explanations.`;
+const CLAIM_SYSTEM_SIMPLE =
+  `${CLAIM_BASE} Junior medical student audience: everyday words only. ` +
+  "You MUST fill plain, clinical, and exam on every claim when the quote supports it — they must be different sentences. " +
+  "plain = ELI5; clinical = why doctors care; exam = one testable pearl.";
+
+const CLAIM_SYSTEM_LAB =
+  `${CLAIM_BASE} The student asks about lab/blood-report interpretation (deficiencies, abnormal values, what the results suggest). ` +
+  "Do NOT write a generic report summary. Each claim must name a specific test/marker and value or flag (low/high/abnormal) from the quote. " +
+  "When they ask what deficiency or abnormality applies, list only findings supported by the quotes.";
 
 /** Strip mobile/app markers and isolate the retrieval question. */
 export function parseStudentQuestion(raw) {
@@ -51,15 +61,30 @@ export function parseStudentQuestion(raw) {
   if (studentMatch) {
     question = compactWhitespace(studentMatch[1]);
   }
+  const sectionOnly = isSectionOnlyAnalyserQuestion(question);
   const overview =
-    /^Provide a document overview/i.test(question) || isDocumentOverviewQuestion(question);
-  return { question, simple, overview };
+    !sectionOnly &&
+    (/^Provide a document overview/i.test(question) || isDocumentOverviewQuestion(question));
+  const labInterpretation =
+    isLabReportFollowUpQuestion(question) &&
+    !overview &&
+    !isDocumentOverviewQuestion(question);
+  return { question, simple, overview, sectionOnly, labInterpretation };
 }
 
 /** Broad document-summary / structure questions — use spread retrieval, not keyword-only scoring. */
+/** Mobile/web analyser chips ask for one section only — not the full overview pipeline. */
+export function isSectionOnlyAnalyserQuestion(question) {
+  const q = String(question || "").trim();
+  if (!q) return false;
+  return /\b(write only|return only)\b/i.test(q) || /\bdo not include\b/i.test(q);
+}
+
 export function isDocumentOverviewQuestion(question) {
   const q = String(question || "").trim();
   if (!q) return false;
+  if (isSectionOnlyAnalyserQuestion(q)) return false;
+  if (/^Provide a document overview/i.test(q)) return true;
   return /\b(summar(?:y|ize|ise)|overview|brief\s+description|roadmap|outline|structure|table\s+of\s+contents|key\s+findings?|important\s+concepts|what\s+does\s+(?:this|the|my)\s+report|report\s+tell|explain\s+(?:the\s+)?findings?|each\s+section|walk\s+me\s+through)\b/i.test(
     q,
   );
@@ -127,6 +152,17 @@ export function chunkDocumentText(raw) {
   });
 }
 
+function labChunkSignal(chunkText) {
+  const lower = String(chunkText || "").toLowerCase();
+  let score = 0;
+  if (/\b(low|high|deficien|abnormal|below|above|decreased|increased|reference|range|critical)\b/.test(lower)) score += 0.35;
+  if (/\b(ha?emoglobin|hgb|hb|ferritin|vitamin|mcv|mch|platelet|wbc|rbc|glucose|hba1c|creatinine|bilirubin)\b/.test(lower)) {
+    score += 0.25;
+  }
+  if (/\d+(\.\d+)?\s*(g\/dl|mg\/dl|mmol\/l|µmol|umol|u\/l|iu\/l|10\^?\d*%|x10)/i.test(chunkText)) score += 0.3;
+  return score;
+}
+
 export function scoreChunk(question, chunkText) {
   const keys = keywords(question);
   if (!keys.length) return 0.05;
@@ -137,7 +173,9 @@ export function scoreChunk(question, chunkText) {
   }
   const density = hits / keys.length;
   const lengthPenalty = Math.min(1, chunkText.length / 200);
-  return density * 0.85 + lengthPenalty * 0.15;
+  let score = density * 0.85 + lengthPenalty * 0.15;
+  if (isLabReportFollowUpQuestion(question)) score += labChunkSignal(chunkText);
+  return score;
 }
 
 function spreadOverviewChunks(chunks, topK) {
@@ -159,7 +197,8 @@ export function retrieveChunks(question, extractedText, { topK = TOP_K, overview
   if (!chunks.length) {
     return { hits: [], abstain: true, reason: "empty_document" };
   }
-  const useOverview = overview || isDocumentOverviewQuestion(question);
+  const useOverview =
+    overview || (isDocumentOverviewQuestion(question) && !isSectionOnlyAnalyserQuestion(question));
   if (useOverview) {
     const hits = spreadOverviewChunks(chunks, topK);
     return { hits, abstain: false, reason: null };
@@ -169,6 +208,13 @@ export function retrieveChunks(question, extractedText, { topK = TOP_K, overview
     .sort((left, right) => right.score - left.score);
   const best = scored[0]?.score ?? 0;
   if (best < MIN_BEST_SCORE) {
+    if (isLabReportFollowUpQuestion(question)) {
+      const labScored = chunks
+        .map((chunk) => ({ ...chunk, score: labChunkSignal(chunk.text) }))
+        .sort((left, right) => right.score - left.score);
+      const labHits = labScored.filter((row) => row.score >= 0.2).slice(0, topK);
+      if (labHits.length) return { hits: labHits, abstain: false, reason: "lab_signal" };
+    }
     const fallback = spreadOverviewChunks(chunks, Math.min(3, topK));
     if (fallback.length) return { hits: fallback, abstain: false, reason: "low_relevance_spread" };
     return { hits: [], abstain: true, reason: "low_relevance" };
@@ -242,9 +288,12 @@ export function localClaimsFromHits(question, hits) {
     for (const row of pick) {
       const quote = row.sentence.slice(0, 320);
       if (!quoteInSource(quote, hit.text)) continue;
+      const sentence = row.sentence.slice(0, 500);
+      const plain = firstSentences(sentence, 1);
       claims.push({
-        text: row.sentence.slice(0, 500),
+        text: sentence,
         quote,
+        plain: plain !== sentence ? plain : undefined,
         source_index: hits.indexOf(hit) + 1,
         chunk_index: hit.index,
         page: hit.page ?? pageLabelForChunk(hit.text),
@@ -304,27 +353,119 @@ function claimBullet(claim, { simple } = {}) {
   return line ? `- ${line}` : "";
 }
 
-function examBullets(claims) {
+function normalizeForDedupe(text) {
+  return String(text || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function isNearDuplicate(a, b) {
+  if (!a || !b) return false;
+  const left = normalizeForDedupe(a);
+  const right = normalizeForDedupe(b);
+  if (!left || !right) return false;
+  if (left === right) return true;
+  const shorter = left.length < right.length ? left : right;
+  const longer = shorter === left ? right : left;
+  return longer.includes(shorter) && shorter.length >= 24;
+}
+
+function quickAnswerText(claims) {
+  const parts = claims
+    .slice(0, 2)
+    .map((c) => c.plain?.trim() || firstSentences(c.text, 1))
+    .filter(Boolean);
+  return firstSentences(parts.join(" "), 3);
+}
+
+function explainedSimplyBullets(claims, quickText) {
+  const bullets = [];
+  const seen = new Set();
+  for (const claim of claims) {
+    let line = "";
+    if (claim.term?.trim() && claim.plain?.trim()) {
+      line = `- **${claim.term.trim()}** — ${claim.plain.trim()}`;
+    } else if (claim.plain?.trim()) {
+      line = `- ${claim.plain.trim()}`;
+    } else if (claim.clinical?.trim() && !isNearDuplicate(claim.clinical, quickText)) {
+      line = `- ${claim.clinical.trim()}`;
+    } else if (claim.text?.trim() && !isNearDuplicate(claim.text, quickText)) {
+      line = `- ${firstSentences(claim.text, 2)}`;
+    }
+    if (!line) continue;
+    const key = normalizeForDedupe(line);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    bullets.push(line);
+  }
+  return bullets.join("\n");
+}
+
+function examPearlsForSimple(claims, plainLines, what) {
+  let exam = examBullets(claims, { avoid: [] });
+  if (exam) return exam;
   const lines = [];
   const seen = new Set();
   for (const claim of claims) {
-    const exam = claim.exam?.trim();
-    if (exam) {
-      const key = exam.toLowerCase();
+    const term = claim.term?.trim();
+    const gist = firstSentences(claim.plain?.trim() || claim.text, 1);
+    if (term && gist) {
+      const line = `- **${term}**: high-yield — ${gist}`;
+      const key = normalizeForDedupe(line);
       if (!seen.has(key)) {
         seen.add(key);
-        lines.push(`- ${exam}`);
+        lines.push(line);
       }
+    } else if (claim.exam?.trim()) {
+      lines.push(`- ${claim.exam.trim()}`);
+    } else if (gist) {
+      lines.push(`- Remember: ${gist}`);
+    }
+    if (lines.length >= 4) break;
+  }
+  if (!lines.length && plainLines.length) {
+    for (const raw of plainLines.slice(0, 3)) {
+      const text = raw.replace(/^\s*-\s*/, "").replace(/\*\*/g, "").trim();
+      if (!text) continue;
+      lines.push(`- Exam tip: ${firstSentences(text, 1)}`);
+    }
+  }
+  if (!lines.length && what) {
+    lines.push(`- Exam tip: ${firstSentences(what, 2)}`);
+  }
+  return lines.join("\n");
+}
+
+function examBullets(claims, { avoid = [] } = {}) {
+  const lines = [];
+  const seen = new Set();
+  const blocked = avoid.map(normalizeForDedupe).filter(Boolean);
+
+  const blockedBy = (candidate) => {
+    const key = normalizeForDedupe(candidate);
+    if (!key || seen.has(key)) return true;
+    return blocked.some((b) => isNearDuplicate(key, b));
+  };
+
+  for (const claim of claims) {
+    const exam = claim.exam?.trim();
+    if (exam && !blockedBy(exam)) {
+      seen.add(normalizeForDedupe(exam));
+      lines.push(`- ${exam}`);
       continue;
     }
-    const text = claim.text?.trim();
-    if (!text) continue;
-    const key = text.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const short = firstSentences(text, 1);
-    if (short) lines.push(`- ${short}`);
-    if (lines.length >= 5) break;
+    const term = claim.term?.trim();
+    const plain = claim.plain?.trim() || firstSentences(claim.text, 1);
+    if (term && plain) {
+      const pearl = `Board pearl — ${term}: ${firstSentences(plain, 1)}`;
+      if (!blockedBy(pearl)) {
+        seen.add(normalizeForDedupe(pearl));
+        lines.push(`- ${pearl}`);
+      }
+    }
+    if (lines.length >= 4) break;
   }
   return lines.join("\n");
 }
@@ -354,7 +495,120 @@ function comparisonTable(claims) {
   return `${header}\n${body}`;
 }
 
-export function formatStudentAnswer(verified, hits, { simple = false, overview = false } = {}) {
+export function formatSectionOnlyAnswer(verified) {
+  const claims = uniqueClaims(verified);
+  if (!claims.length) return ABSTAIN;
+  return claims
+    .map((c) => claimBullet(c, { simple: true }))
+    .filter(Boolean)
+    .join("\n")
+    .trim();
+}
+
+/** Simple-explanation chip: four roles, no repeated "Quick answer" block. */
+export function formatSimpleExplanationAnswer(verified, hits) {
+  const claims = uniqueClaims(verified);
+  if (!claims.length) return ABSTAIN;
+
+  const lead = claims[0];
+  const what =
+    lead.plain?.trim() ||
+    (lead.term ? `${lead.term} is ${firstSentences(lead.text, 1).toLowerCase()}` : firstSentences(lead.text, 2));
+
+  const plainLines = [];
+  const plainSeen = new Set([normalizeForDedupe(what)]);
+  for (const claim of claims) {
+    if (claim.term?.trim() && claim.plain?.trim()) {
+      const line = `- **${claim.term.trim()}** — ${claim.plain.trim()}`;
+      const key = normalizeForDedupe(line);
+      if (plainSeen.has(key)) continue;
+      plainSeen.add(key);
+      plainLines.push(line);
+      continue;
+    }
+    if (claim.plain?.trim() && !isNearDuplicate(claim.plain, what)) {
+      const line = `- ${claim.plain.trim()}`;
+      const key = normalizeForDedupe(line);
+      if (plainSeen.has(key)) continue;
+      plainSeen.add(key);
+      plainLines.push(line);
+    }
+  }
+
+  const clinicalLines = [];
+  const clinSeen = new Set();
+  for (const claim of claims) {
+    const line = claim.clinical?.trim();
+    if (!line || isNearDuplicate(line, what)) continue;
+    const key = normalizeForDedupe(line);
+    if (clinSeen.has(key)) continue;
+    clinSeen.add(key);
+    clinicalLines.push(`- ${line}`);
+  }
+  if (!clinicalLines.length) {
+    for (const claim of claims.slice(1, 3)) {
+      const bit = claim.plain?.trim() || (claim.text?.trim() ? firstSentences(claim.text, 1) : "");
+      if (!bit || isNearDuplicate(bit, what)) continue;
+      const key = normalizeForDedupe(bit);
+      if (clinSeen.has(key)) continue;
+      clinSeen.add(key);
+      clinicalLines.push(`- ${bit}`);
+    }
+  }
+
+  const exam = examPearlsForSimple(claims, plainLines, what);
+
+  const lines = ["## What it is", what];
+  if (plainLines.length) {
+    lines.push("", "## In plain words", plainLines.join("\n"));
+  }
+  if (clinicalLines.length) {
+    lines.push("", "## Why it matters clinically", clinicalLines.join("\n"));
+  }
+  lines.push("", "## Remember for exams", exam || `- Recall the main idea: ${firstSentences(what, 1)}`);
+  if (lead.quote) {
+    lines.push("", "## From your document", `> “${normalizeForQuoteMatch(lead.quote)}”`);
+  }
+  lines.push(
+    "",
+    `_Based on ${hits.length} passage${hits.length === 1 ? "" : "s"} from your upload. Study aid only — not clinical advice._`,
+  );
+  return lines.join("\n").trim();
+}
+
+export function formatLabInterpretationAnswer(verified, hits) {
+  const claims = uniqueClaims(verified);
+  if (!claims.length) return ABSTAIN;
+
+  const findingLines = claims
+    .map((c) => {
+      const label = c.term?.trim() || firstSentences(c.text, 1);
+      const detail = c.plain?.trim() || c.text?.trim();
+      return detail ? `- **${label}** — ${detail}` : `- ${c.text}`;
+    })
+    .join("\n");
+
+  const valueLines = claims
+    .map((c, index) => {
+      const pageLoc = c.page != null && c.page !== "" ? `, p. ${c.page}` : "";
+      const loc = Number.isFinite(c.chunk_index) ? ` (passage ${c.chunk_index + 1}${pageLoc})` : "";
+      return `> [${index + 1}]${loc} “${normalizeForQuoteMatch(c.quote)}”`;
+    })
+    .join("\n\n");
+
+  const lines = [
+    "## Findings from your report",
+    findingLines,
+    "",
+    "## Values in the document",
+    valueLines,
+    "",
+    `_Based on ${hits.length} passage${hits.length === 1 ? "" : "s"} from your upload. Study aid only — not clinical advice for a specific patient._`,
+  ];
+  return lines.join("\n").trim();
+}
+
+export function formatStudentAnswer(verified, hits, { simple = false, overview = false, compact = false } = {}) {
   const claims = uniqueClaims(verified);
   if (!claims.length) return ABSTAIN;
 
@@ -399,23 +653,15 @@ export function formatStudentAnswer(verified, hits, { simple = false, overview =
     return lines.join("\n").trim();
   }
 
-  const quick = firstSentences(
-    claims
-      .slice(0, 2)
-      .map((c) => c.text)
-      .join(" "),
-    3,
-  );
-  const explainBullets = claims
-    .map((c) => claimBullet(c, { simple }))
-    .filter(Boolean)
-    .join("\n");
-  const clinical = clinicalSection(claims);
-  const exam = examBullets(claims);
-  const table = simple ? "" : comparisonTable(claims);
+  const quick = quickAnswerText(claims) || firstSentences(claims[0]?.text, 2) || claims[0].text;
+  const explainBullets = explainedSimplyBullets(claims, quick) || claims.map((c) => claimBullet(c, { simple })).filter(Boolean).join("\n");
+  const clinical = compact ? "" : clinicalSection(claims);
+  const exam = examBullets(claims, { avoid: [quick, explainBullets] });
+  const table = simple || compact ? "" : comparisonTable(claims);
+  const excerptClaims = compact ? claims.slice(0, 2) : claims.slice(0, 3);
 
-  const lines = ["## Quick answer", quick || claims[0].text, "", "## Explained simply", explainBullets];
-  if (clinical) {
+  const lines = ["## Quick answer", quick, "", "## Explained simply", explainBullets];
+  if (clinical && !isNearDuplicate(clinical, quick)) {
     lines.push("", "## Clinical context", clinical);
   }
   if (table) {
@@ -425,7 +671,7 @@ export function formatStudentAnswer(verified, hits, { simple = false, overview =
     lines.push("", "## Key takeaways & exam points", exam);
   }
   lines.push("", "## Supporting excerpts from your document", "");
-  claims.forEach((claim, index) => {
+  excerptClaims.forEach((claim, index) => {
     const pageLoc = claim.page != null && claim.page !== "" ? `, p. ${claim.page}` : "";
     const loc = Number.isFinite(claim.chunk_index) ? ` (passage ${claim.chunk_index + 1}${pageLoc})` : pageLoc ? ` (${pageLoc.trim()})` : "";
     lines.push(`> [${index + 1}]${loc} “${normalizeForQuoteMatch(claim.quote)}”`, "");
@@ -434,6 +680,27 @@ export function formatStudentAnswer(verified, hits, { simple = false, overview =
     `_Based on ${hits.length} passage${hits.length === 1 ? "" : "s"} from your upload (${claims.length} verified point${claims.length === 1 ? "" : "s"}). Study aid only — not clinical advice._`,
   );
   return lines.join("\n").trim();
+}
+
+function retrievalTopK(parsed) {
+  if (parsed.overview) return 4;
+  if (parsed.labInterpretation) return 4;
+  if (parsed.sectionOnly || parsed.simple) return 2;
+  return TOP_K;
+}
+
+function claimMaxTokens(parsed) {
+  if (parsed.overview) return 900;
+  if (parsed.sectionOnly) return 320;
+  if (parsed.simple) return 480;
+  return 520;
+}
+
+function maxClaimsFor(parsed) {
+  if (parsed.sectionOnly) return 3;
+  if (parsed.simple) return 3;
+  if (parsed.overview) return 4;
+  return 4;
 }
 
 export async function answerFromSharedDocument({
@@ -452,7 +719,8 @@ export async function answerFromSharedDocument({
     );
   }
 
-  const { hits, abstain } = retrieveChunks(q, extractedText, { overview: parsed.overview });
+  const topK = retrievalTopK(parsed);
+  const { hits, abstain } = retrieveChunks(q, extractedText, { overview: parsed.overview, topK });
   if (abstain || !hits.length) return ABSTAIN;
 
   const sourcesBlock = hits
@@ -462,16 +730,22 @@ export async function answerFromSharedDocument({
     })
     .join("\n\n");
 
-  const claimSystem = parsed.simple ? CLAIM_SYSTEM_SIMPLE : CLAIM_SYSTEM;
+  const claimSystem = parsed.labInterpretation
+    ? CLAIM_SYSTEM_LAB
+    : parsed.simple
+      ? CLAIM_SYSTEM_SIMPLE
+      : CLAIM_SYSTEM;
+  const claimLimit = maxClaimsFor(parsed);
+  const systemWithLimit = `${claimSystem} Return at most ${claimLimit} claims.`;
 
   let verified = [];
   if (openaiChat) {
     try {
       const raw = await openaiChat({
-        system: claimSystem,
+        system: systemWithLimit,
         userContent: `Sources:\n${sourcesBlock}\n\nQuestion: ${q}\n\nJSON:`,
         temperature,
-        max_tokens: 1100,
+        max_tokens: claimMaxTokens(parsed),
       });
       verified = verifyClaims(parseClaimsJson(raw), hits);
     } catch (err) {
@@ -484,7 +758,20 @@ export async function answerFromSharedDocument({
   }
 
   if (!verified.length) return ABSTAIN;
-  return formatStudentAnswer(verified, hits, { simple: parsed.simple, overview: parsed.overview });
+  if (parsed.simple) {
+    return formatSimpleExplanationAnswer(verified, hits);
+  }
+  if (parsed.sectionOnly) {
+    return formatSectionOnlyAnswer(verified);
+  }
+  if (parsed.labInterpretation) {
+    return formatLabInterpretationAnswer(verified, hits);
+  }
+  return formatStudentAnswer(verified, hits, {
+    simple: false,
+    overview: parsed.overview,
+    compact: false,
+  });
 }
 
 export { ABSTAIN as GROUNDED_DOCUMENT_ABSTAIN };

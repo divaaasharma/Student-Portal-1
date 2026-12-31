@@ -6,7 +6,7 @@
 const RESEARCH_RE =
   /\b(research\s+papers?|reserch|real-?world\s+research|search\s+(?:for\s+)?(?:papers?|literature|pprs)|fetch\s+(?:research\s+)?papers?|pub\s*med|pomed|from\s+pubmed|evidence(?:-based)?|literature\s+search|journal\s+articles?|citations?|clinical\s+trials?|systematic\s+reviews?|meta-?analys(?:is|es)|pmid)\b/i;
 const QUIZ_START_RE =
-  /\b(generate\s+(?:a\s+)?quiz|create\s+(?:a\s+)?quiz|quiz\s+me|test\s+me|mcqs?|multiple\s+choice|quiz\s+on\s+what)\b/i;
+  /\b(generate\s+(?:a\s+)?quiz|create\s+(?:a\s+)?(?:quiz|practice\s+questions)|practice\s+questions|quiz\s+me|test\s+me|mcqs?|multiple\s+choice|quiz\s+on\s+what)\b/i;
 const CASE_RE =
   /\b(clinical\s+case|case\s+stud(?:y|ies)|patient\s+presents|vignette|simulate\s+(?:a\s+)?case)\b/i;
 const EXPLAIN_RE =
@@ -33,10 +33,13 @@ export const WORKFLOW_AGENTS = {
 };
 
 export function extractQuizTopic(utterance) {
+  const text = String(utterance || "").trim();
   return (
-    utterance.match(/\b(?:quiz|test)\s+me\s+(?:on|about)\s+(.+?)[.?!]?$/i)?.[1]?.trim()
-    || utterance.match(/\b(?:generate|create)\s+(?:a\s+)?quiz\s+(?:based\s+on|on|about)\s+(.+?)[.?!]?$/i)?.[1]?.trim()
-    || utterance.match(/\b(?:quiz|mcqs?)\s+(?:on|about|for)\s+(.+?)[.?!]?$/i)?.[1]?.trim()
+    text.match(/\b(?:quiz|test)\s+me\s+(?:on|about)\s+(.+?)[.?!]?$/i)?.[1]?.trim()
+    || text.match(/\b(?:generate|create)\s+(?:a\s+)?quiz\s+(?:based\s+on|on|about|for)\s+(.+?)[.?!]?$/i)?.[1]?.trim()
+    || text.match(/\b(?:generate|create)\s+(?:a\s+)?practice\s+questions\s+(?:on|about|for)\s+(.+?)[.?!]?$/i)?.[1]?.trim()
+    || text.match(/\bpractice\s+questions\s+(?:on|about|for)\s+(.+?)[.?!]?$/i)?.[1]?.trim()
+    || text.match(/\b(?:quiz|mcqs?)\s+(?:on|about|for)\s+(.+?)[.?!]?$/i)?.[1]?.trim()
     || null
   );
 }

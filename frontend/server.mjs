@@ -102,6 +102,12 @@ app.get("/api/student-portal/health", (_req, res) => {
       voice_orchestrator: (process.env.STUDENT_VOICE_ORCHESTRATOR ?? "true").trim().toLowerCase() !== "0" &&
         (process.env.STUDENT_VOICE_ORCHESTRATOR ?? "true").trim().toLowerCase() !== "false",
     },
+    lecture_notes: {
+      pipeline_version: 2,
+      audio_upload: true,
+      storage: process.env.DATABASE_URL || process.env.POSTGRES_URL ? "student_lecture_notes" : "inline_json",
+      ffmpeg: true,
+    },
     realtime: {
       direct_ws: "/api/student/messages/ws",
       community_sse: "/api/student/community/channels/:slug/events",

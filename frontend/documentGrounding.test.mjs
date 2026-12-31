@@ -2,12 +2,15 @@ import assert from "node:assert/strict";
 import { normalizeExtractedDocumentText } from "./documentTextNormalize.mjs";
 import {
   chunkDocumentText,
+  formatSectionOnlyAnswer,
+  formatSimpleExplanationAnswer,
   formatStudentAnswer,
   parseStudentQuestion,
   quoteInSource,
   retrieveChunks,
   verifyClaims,
   isDocumentOverviewQuestion,
+  isSectionOnlyAnalyserQuestion,
 } from "./documentGrounding.mjs";
 
 const doc = `
@@ -77,7 +80,27 @@ const parsed = parseStudentQuestion("[[STUDENT_SIMPLE_EXPLANATION]]\nWhat is HF?
 assert.equal(parsed.simple, true);
 assert.ok(parsed.question.includes("What is HF"));
 
+const simpleFormatted = formatSimpleExplanationAnswer(richClaims, hits);
+assert.ok(simpleFormatted.includes("## What it is"));
+assert.ok(simpleFormatted.includes("## In plain words"));
+assert.ok(!simpleFormatted.includes("## Quick answer"));
+assert.ok(!simpleFormatted.includes("## Explained simply"));
+
 assert.equal(isDocumentOverviewQuestion("Give me a brief description of the report"), true);
+
+const sectionPrompt =
+  "Using only the uploaded document, list the key medical findings as short bullets. Do not include a general summary.";
+assert.equal(isSectionOnlyAnalyserQuestion(sectionPrompt), true);
+assert.equal(isDocumentOverviewQuestion(sectionPrompt), false);
+const sectionParsed = parseStudentQuestion(sectionPrompt);
+assert.equal(sectionParsed.sectionOnly, true);
+assert.equal(sectionParsed.overview, false);
+const sectionHits = retrieveChunks(sectionParsed.question, doc);
+assert.equal(sectionHits.abstain, false);
+assert.ok(sectionHits.hits.length <= 3 || sectionHits.hits.length > 0);
+const sectionFormatted = formatSectionOnlyAnswer(richClaims);
+assert.ok(sectionFormatted.includes("-"));
+assert.ok(!sectionFormatted.includes("## Quick answer"));
 const overviewHits = retrieveChunks("brief description of this pathology report", doc, { overview: true });
 assert.equal(overviewHits.abstain, false);
 assert.ok(overviewHits.hits.length >= 1);

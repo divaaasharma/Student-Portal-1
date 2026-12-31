@@ -142,14 +142,14 @@ const StudentPortalFrame: React.FC = () => {
       </aside>
 
       {open && (
-        <div className="fixed inset-0 z-40 md:hidden">
+        <div className="fixed inset-0 z-40 md:hidden" role="presentation">
           <button
             type="button"
             aria-label="Close menu"
             className="absolute inset-0 bg-black/40"
             onClick={() => setOpen(false)}
           />
-          <aside className="relative h-full w-[min(17.5rem,calc(100vw-2.5rem))] bg-[var(--sp-navy)]">
+          <aside className="absolute inset-y-0 left-0 flex h-dvh w-[min(17.5rem,calc(100vw-2.5rem))] max-w-[calc(100vw-2.5rem)] flex-col bg-[var(--sp-navy)] shadow-[4px_0_24px_rgba(0,0,0,0.18)]">
             <StudentNav onNavigate={() => setOpen(false)} />
           </aside>
         </div>

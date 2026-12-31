@@ -4,6 +4,23 @@ import { createVoiceAgents, runAgentsParallel } from "./agents.mjs";
 import { verifyAgentOutputs, validateWorkflowReply } from "./verifier.mjs";
 import { composeChatScript, composeSpokenScript } from "./composer.mjs";
 import { detectWorkflow, extractQuizTopic, parseQuizAnswer, publicQuizSession } from "./workflow.mjs";
+
+function resolveQuizTopic(topic, utterance, ctx) {
+  let resolved = String(topic || "").trim();
+  const vague = !resolved || /^(this|that|the)\s+topic$/i.test(resolved);
+  if (vague) {
+    resolved = extractQuizTopic(utterance) || "";
+  }
+  if (!resolved || /^(this|that|the)\s+topic$/i.test(resolved)) {
+    const lastUser = [...(ctx.recent_turns || [])].reverse().find((row) => row.role === "user");
+    const prior = String(lastUser?.content || "").trim();
+    resolved = extractQuizTopic(prior) || prior.replace(/\?+$/, "").trim();
+  }
+  if (!resolved || resolved.length < 4 || /^(this|that|the)\s+topic$/i.test(resolved)) {
+    resolved = ctx.weak_topics?.[0] || ctx.gap_topics?.[0] || "general medicine";
+  }
+  return resolved.slice(0, 120);
+}
 import {
   classifyTurnIntent,
   enrichUtteranceWithRecentContext,
@@ -112,9 +129,7 @@ async function handleQuizIntent(intent, ctx, utterance, { learning, user, store,
       topic = ctx.weak_topics?.[0] || ctx.gap_topics?.[0] || "general medicine";
     }
   }
-  if (!topic) {
-    topic = planTopicFromUtterance(utterance) || ctx.weak_topics?.[0] || "general medicine";
-  }
+  topic = resolveQuizTopic(topic, utterance, ctx);
   return startQuizForTopic(topic, { learning, user, store, chatJson, deps });
 }
 

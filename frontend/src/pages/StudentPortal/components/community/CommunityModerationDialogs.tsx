@@ -66,7 +66,10 @@ export function ReportMessageDialog({ channelSlug, messageId, authorId, close, p
     const details = description.trim();
     void run((signal) => reportCommunityMessage({
       channel_slug: channelSlug, message_id: messageId, reason, ...(details ? { description: details } : {}),
-    }, signal), () => setReported(true), "Could not submit your report. Please try again.");
+    }, signal), () => {
+      setReported(true);
+      window.dispatchEvent(new Event("dkai:moderation-refresh"));
+    }, "Could not submit your report. Please try again.");
   };
 
   return <ChatDialog title={reported ? "Report submitted" : "Report Message"} close={close} dismissible={!pending}>

@@ -1,6 +1,26 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Archive, ArchiveRestore, Camera, Check, ChevronDown, Ellipsis, FileUp, Loader2, MessageSquare, Mic, MoreVertical, PanelLeft, PanelRight, Pencil, Pin, Plus, Share2, Square, Trash2, X } from "lucide-react";
-// Plus = attach; FileUp kept for upload affordance inside the attach menu.
+import {
+  Archive,
+  ArchiveRestore,
+  Camera,
+  Check,
+  ChevronDown,
+  Ellipsis,
+  FileUp,
+  Loader2,
+  MessageSquare,
+  Mic,
+  MoreVertical,
+  PanelLeft,
+  PanelRight,
+  Pencil,
+  Pin,
+  Plus,
+  Share2,
+  Square,
+  Trash2,
+  X,
+} from "lucide-react";
 import { getCurrentUser } from "../../../api/auth";
 import { useOptionalTheme } from "../../../contexts/ThemeContext";
 import {
@@ -115,7 +135,7 @@ function lectureSheet(note: LectureNoteSummary): string {
         .join("\n"),
     ),
   ];
-  return blocks.join("\n\n");
+  return blocks.filter(Boolean).join("\n\n");
 }
 
 function lectureSummary(note: LectureNoteSummary): string {
@@ -141,6 +161,8 @@ const StudentAva: React.FC = () => {
   const ownerId = avaOwnerId(profile?.id);
   const [turns, setTurns] = useState<AvaTurn[]>(welcomeTurns);
   const [draft, setDraft] = useState("");
+  const [pendingFile, setPendingFile] = useState<File | null>(null);
+  const [uploading, setUploading] = useState(false);
   const [pending, setPending] = useState<AvaPending>(null);
   const [language, setLanguage] = useState<Language>("en");
   const [speakReplies, setSpeakReplies] = useState(true);
@@ -161,15 +183,13 @@ const StudentAva: React.FC = () => {
   const [pendingDelete, setPendingDelete] = useState<AvaChatSession | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [cameraOpen, setCameraOpen] = useState(false);
-  const [uploading, setUploading] = useState(false);
-  const [pendingFile, setPendingFile] = useState<File | null>(null);
   const [pendingClearAll, setPendingClearAll] = useState(false);
   const [sessions, setSessions] = useState<AvaChatSession[]>([]);
   const [activeId, setActiveId] = useState(newAvaId);
   const [storeReady, setStoreReady] = useState(false);
   const [liveQuiz, setLiveQuiz] = useState<StudentAvaQuizSession | null>(null);
-  const lectureInput = useRef<HTMLInputElement | null>(null);
   const uploadedNames = useRef<string[]>([]);
+  const lectureInput = useRef<HTMLInputElement | null>(null);
   const recorder = useRef<MediaRecorder | null>(null);
   const chunks = useRef<Blob[]>([]);
   const stream = useRef<MediaStream | null>(null);
@@ -346,8 +366,10 @@ const StudentAva: React.FC = () => {
     setActiveId(nextId);
     setTurns(welcomeTurns());
     setPending(null);
+    setPendingFile(null);
     setDraft("");
     setError(null);
+    uploadedNames.current = [];
     writeAvaStore(ownerId, { sessions, activeId: nextId });
   };
 
@@ -433,12 +455,12 @@ const StudentAva: React.FC = () => {
   const send = async (message: string, token?: string) => {
     const text = message.trim();
     const file = pendingFile;
+
     if ((!text && !file) || busy) return;
     beginSpokenTurn();
     setBusy(true);
     setError(null);
     setDraft("");
-    setPendingFile(null);
     try {
       if (file && !token) {
         const reject = await validateLectureFile(file);
@@ -480,8 +502,9 @@ const StudentAva: React.FC = () => {
       voice.dismissLive();
       setError(errorText(err));
     } finally {
-      setUploading(false);
       setBusy(false);
+      setUploading(false);
+      setPendingFile(null);
     }
   };
 
@@ -497,6 +520,7 @@ const StudentAva: React.FC = () => {
         const reject = await validateLectureFile(file);
         if (reject) {
           setError(reject);
+          if (file) setPendingFile(file);
           return;
         }
         setUploading(true);
@@ -533,8 +557,8 @@ const StudentAva: React.FC = () => {
       setError(mediaError(err));
       if (file) setPendingFile(file);
     } finally {
-      setUploading(false);
       setBusy(false);
+      setUploading(false);
     }
   };
 
@@ -982,7 +1006,7 @@ const StudentAva: React.FC = () => {
           </button>
         )}
         <ChatMenu
-          label="Attach file"
+          label="Attach"
           icon={uploading ? <Loader2 size={18} className="animate-spin" /> : <Plus size={18} aria-hidden="true" />}
           up
           disabled={busy || !!pending || recording || uploading}

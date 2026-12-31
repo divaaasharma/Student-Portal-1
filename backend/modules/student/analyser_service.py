@@ -48,6 +48,20 @@ STUDY_SYSTEM = (
     "or findings that are not visible in the provided content."
 )
 
+_SECTION_ONLY = re.compile(r"\b(do not include|write only|return only)\b", re.I)
+_SIMPLE_MARKER = "[[STUDENT_SIMPLE_EXPLANATION]]"
+
+
+def _max_tokens_for_question(question: str) -> int:
+    text = (question or "").strip()
+    if _SECTION_ONLY.search(text):
+        return 480
+    if text.startswith(_SIMPLE_MARKER):
+        return 640
+    if text.startswith("Provide a document overview"):
+        return 1100
+    return 900
+
 
 class AnalyserUploadError(Exception):
     def __init__(self, message: str, status_code: int = 400):
@@ -340,7 +354,7 @@ def grounded_answer(
         )
     response = client.messages.create(
         model=model,
-        max_tokens=1200,
+        max_tokens=_max_tokens_for_question(question),
         temperature=0.2,
         system=STUDY_SYSTEM,
         messages=[{"role": "user", "content": content}],

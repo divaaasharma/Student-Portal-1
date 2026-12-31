@@ -18,7 +18,7 @@ from modules.student.deps import require_student
 log = logging.getLogger(__name__)
 
 from modules.student.evidence_voice import transcribe_clip
-from modules.student.lecture_notes import create_notes, delete_note, get_note, list_notes
+from modules.student.lecture_notes import create_notes, delete_note, get_note, list_notes, regenerate_lecture_section
 from modules.student.evidence_service import profile_snapshot
 from modules.student.student_assistant import handle_message, read_photo_text
 from modules.student.student_context import StudentContext
@@ -71,6 +71,17 @@ async def student_lecture_note_create(
     return create_notes(db, user, data, file.filename or "lecture", file.content_type or "")
 
 
+@router.post("/notes/{note_id}/regenerate")
+def student_lecture_note_regenerate(
+    note_id: str,
+    payload: dict,
+    db: Session = Depends(get_db),
+    user=Depends(require_student),
+):
+    section = str(payload.get("section") or "summary")
+    return regenerate_lecture_section(db, user, note_id, section)
+
+
 def _active_files(value) -> list[str]:
     if isinstance(value, str):
         try:
@@ -90,6 +101,7 @@ def student_assistant_chat(payload: dict, db: Session = Depends(get_db), user=De
         user,
         "" if payload.get("message") is None else str(payload.get("message")),
         None if token is None else str(token),
+        None,
         active_files=_active_files(payload.get("active_files")),
     )
 

@@ -12,7 +12,7 @@ from src.api.openai_voice_router import WHISPER_HALLUCINATIONS, _score_transcrip
 from modules.student.evidence_service import ask_session
 from modules.student.research_companion import voice_allowed
 
-ALLOWED = {".webm", ".mp3", ".wav", ".m4a", ".ogg"}
+ALLOWED = {".webm", ".mp3", ".wav", ".m4a", ".ogg", ".aac"}
 MAX_BYTES = 8 * 1024 * 1024
 
 

@@ -13,7 +13,7 @@ import {
   type ResearchClaim,
   type ResearchMode,
 } from "../types";
-import { relativeTime } from "../ui/format";
+import { formatBriefDate } from "../ui/format";
 import { card } from "../ui/tokens";
 import MedicalSearch from "./MedicalSearch";
 
@@ -126,17 +126,17 @@ const ResearchAssistant: React.FC = () => {
       <section className={`${card} p-5 sm:p-6`}>
         <p className="text-xs font-bold uppercase tracking-[0.14em] text-[var(--sp-action)]">AI Medical Research</p>
         <h2 className="mt-2 text-2xl font-semibold text-[var(--sp-ink)]">Cited research briefs</h2>
-        <p className="mt-2 max-w-2xl text-sm leading-6 text-[var(--sp-ink-soft)]">
+        <p className="mt-2 text-sm leading-6 text-[var(--sp-ink-soft)]">
           Claims are kept only when their citation was retrieved from a medical source.
         </p>
-        <div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-2">
+        <div className="mt-4 flex flex-col gap-2">
           {RESEARCH_MODES.map((item) => (
             <button
               key={item.id}
               type="button"
               onClick={() => setMode(item.id)}
               className={[
-                "rounded-xl px-3 py-2 text-left text-sm font-semibold",
+                "w-full rounded-xl px-4 py-3.5 text-left text-sm font-bold",
                 mode === item.id
                   ? "bg-[var(--sp-action)] text-[var(--sp-action-ink)]"
                   : "bg-[var(--sp-bg)] text-[var(--sp-ink)]",
@@ -147,13 +147,13 @@ const ResearchAssistant: React.FC = () => {
           ))}
         </div>
         <form
-          className="mt-4 flex flex-col gap-2 sm:flex-row"
+          className="mt-4 flex flex-col gap-3"
           onSubmit={(event) => {
             event.preventDefault();
             void run();
           }}
         >
-          <label className="min-w-0 flex-1">
+          <label className="min-w-0">
             <span className="sr-only">Research question</span>
             <input
               value={query}
@@ -166,7 +166,7 @@ const ResearchAssistant: React.FC = () => {
           <button
             type="submit"
             disabled={busy || !query.trim()}
-            className="inline-flex items-center justify-center gap-2 rounded-xl bg-[var(--sp-action)] px-4 py-2.5 text-base font-semibold text-[var(--sp-action-ink)] disabled:opacity-60"
+            className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--sp-action)] px-4 py-3 text-base font-semibold text-[var(--sp-action-ink)] disabled:opacity-60"
           >
             <BookOpen size={18} />
             {busy ? "Working…" : "Create brief"}
@@ -227,7 +227,7 @@ const ResearchAssistant: React.FC = () => {
       )}
 
       <section className={`${card} p-5 sm:p-6`}>
-        <h2 className="text-sm font-semibold text-[var(--sp-ink)]">Saved briefs</h2>
+        <h2 className="text-base font-bold text-[var(--sp-ink)]">Saved briefs</h2>
         {briefs.length === 0 ? (
           <p className="mt-3 text-sm text-[var(--sp-ink-soft)]">No research briefs yet.</p>
         ) : (
@@ -237,7 +237,7 @@ const ResearchAssistant: React.FC = () => {
                 <button type="button" onClick={() => void open(brief.id)} className="min-w-0 text-left">
                   <span className="block truncate text-sm font-semibold text-[var(--sp-ink)]">{brief.title}</span>
                   <span className="mt-1 block text-sm text-[var(--sp-ink-soft)]">
-                    {brief.mode} · {relativeTime(brief.created_at)}
+                    {brief.mode} · {formatBriefDate(brief.created_at)}
                   </span>
                 </button>
                 <button type="button" onClick={() => void remove(brief.id)} className="shrink-0 text-sm font-semibold text-red-600">

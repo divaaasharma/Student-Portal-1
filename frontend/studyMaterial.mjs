@@ -1,5 +1,6 @@
 /** Resolve lecture notes / analyser documents + session attachment context (AVA + voice). */
 import { looksLikeBinaryLeakInText } from "./avaContentGuard.mjs";
+import { loadLectureNote } from "./lectureNotePersistence.mjs";
 
 const UPLOAD_LINE = /^\s*Uploaded\s+(.+?)\s*$/im;
 const UPLOAD_PAREN = /\(Uploaded\s+([^)]+)\)/gi;
@@ -19,6 +20,14 @@ const LECTURE_STUDY_TOOLS =
 const GENERAL_CURRICULUM =
   /\bwhat\s+is\s+(?:the\s+)?[a-z][a-z\s-]{2,40}\??$|\bdefine\s+[a-z][a-z\s-]{2,40}\b|\bexplain\s+(?:cardiology|ecg|anatomy|physiology)\b/i;
 
+/** Lab reports / blood work follow-ups (often asked after an initial summary). */
+const LAB_REPORT_FOLLOWUP =
+  /\b(deficien(?:cy|t)|anaemi|anemia|haemoglobin|hemoglobin|ferritin|vitamin|iron|platelet|mcv|mch|mchc|wbc|rbc|glucose|hba1c|cholesterol|triglyceride|creatinine|bilirubin|lab(?:oratory)?|blood\s+(?:test|work|report)|abnormal|below\s+normal|above\s+normal|reference\s+range|out\s+of\s+range|such\s+(?:a\s+)?person|this\s+patient|these\s+(?:results|values|tests|findings)|what\s+kind\s+of|which\s+(?:test|marker|value|parameter))\b/i;
+
+export function isLabReportFollowUpQuestion(utterance) {
+  return LAB_REPORT_FOLLOWUP.test(String(utterance || "").trim());
+}
+
 export function parseStudyRefs(rawList = []) {
   const names = new Set();
   const noteIds = new Set();
@@ -33,6 +42,43 @@ export function parseStudyRefs(rawList = []) {
     else names.add(token.toLowerCase());
   }
   return { names, noteIds, documentIds };
+}
+
+/** De-dupe refs; later entries win (most recent upload). */
+export function orderedStudyRefs(rawList = []) {
+  const map = new Map();
+  for (const item of normalizeFileList(rawList)) {
+    const key = item.toLowerCase();
+    map.delete(key);
+    map.set(key, item);
+  }
+  return [...map.values()].slice(-8);
+}
+
+/** Which upload should ground this turn — prefers filename in the message, else latest note/doc ref. */
+export function primaryStudyRef(rawList = [], utterance = "") {
+  const ordered = orderedStudyRefs(rawList);
+  if (!ordered.length) return null;
+  const text = String(utterance || "");
+  for (const name of extractFilenamesFromUserContent(text)) {
+    const lower = name.toLowerCase();
+    const exact = ordered.find((token) => token.toLowerCase() === lower);
+    if (exact) return exact;
+    const byName = ordered.find(
+      (token) => !/^note:/i.test(token) && !/^doc:/i.test(token) && token.toLowerCase() === lower,
+    );
+    if (byName) return byName;
+  }
+  const lectureHint = text.match(/\b(?:this|the|my)\s+[\w\s-]{0,48}\b(lecture|recording|audio|upload)\b/i);
+  if (lectureHint) {
+    for (let i = ordered.length - 1; i >= 0; i -= 1) {
+      if (/^note:/i.test(ordered[i]) || /^doc:/i.test(ordered[i])) return ordered[i];
+    }
+  }
+  for (let i = ordered.length - 1; i >= 0; i -= 1) {
+    if (/^note:/i.test(ordered[i]) || /^doc:/i.test(ordered[i])) return ordered[i];
+  }
+  return ordered[ordered.length - 1];
 }
 
 export function extractFilenamesFromUserContent(content) {
@@ -56,39 +102,22 @@ function normalizeFileList(raw) {
 
 /** Collect attachment refs from recent Ava turns (metadata, note:/doc: ids, filenames). */
 export function activeStudyRefsFromTurns(recentTurns = [], activeFiles = []) {
-  const seen = new Set();
-  const ordered = [];
-  const push = (raw) => {
-    const token = String(raw || "").trim();
-    if (!token) return;
-    const key = token.toLowerCase();
-    if (seen.has(key)) return;
-    seen.add(key);
-    ordered.unshift(token);
-  };
-  for (const name of normalizeFileList(activeFiles)) push(name);
-  for (const turn of [...recentTurns].reverse().slice(0, 12)) {
+  const collected = [];
+  for (const turn of (recentTurns || []).slice(-12)) {
     const meta = turn?.metadata || {};
-    if (meta.active_note_id) push(`note:${meta.active_note_id}`);
-    if (meta.active_document_id) push(`doc:${meta.active_document_id}`);
-    for (const name of normalizeFileList(meta.active_files)) push(name);
+    if (meta.active_note_id) collected.push(`note:${meta.active_note_id}`);
+    if (meta.active_document_id) collected.push(`doc:${meta.active_document_id}`);
+    for (const name of normalizeFileList(meta.active_files)) collected.push(name);
     if (turn?.role === "user") {
-      for (const name of extractFilenamesFromUserContent(turn.content)) push(name);
+      for (const name of extractFilenamesFromUserContent(turn.content)) collected.push(name);
     }
   }
-  return ordered.slice(-8);
+  for (const name of normalizeFileList(activeFiles)) collected.push(name);
+  return orderedStudyRefs(collected);
 }
 
 export function mergeActiveFiles(clientFiles, sessionFiles) {
-  const out = [];
-  const seen = new Set();
-  for (const name of [...normalizeFileList(clientFiles), ...normalizeFileList(sessionFiles)]) {
-    const key = name.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(name);
-  }
-  return out.slice(-8);
+  return orderedStudyRefs([...normalizeFileList(sessionFiles), ...normalizeFileList(clientFiles)]);
 }
 
 export function resolveSessionActiveFiles(clientFiles, conversationContext) {
@@ -108,12 +137,25 @@ export function hasActiveStudyUploads(activeFiles = []) {
 }
 
 /** True when answers must stay on uploaded file excerpts (not general tutor knowledge). */
+const LECTURE_THIS_REF =
+  /\b(?:this|the|my)\s+[\w\s-]{0,48}\b(?:lecture|recording|audio|upload)\b/i;
+
 export function shouldBindToUploadedDocuments(utterance, activeFiles = []) {
   if (!hasActiveStudyUploads(activeFiles)) return false;
   if (isDocumentScopedQuestion(utterance)) return true;
   if (EXPLICIT_DOCUMENT_REF.test(String(utterance || ""))) return true;
+  if (LECTURE_THIS_REF.test(String(utterance || ""))) return true;
+  if (extractFilenamesFromUserContent(utterance).length) return true;
   const q = String(utterance || "").trim();
   if (LECTURE_STUDY_TOOLS.test(q)) return true;
+  if (LAB_REPORT_FOLLOWUP.test(q)) return true;
+  if (
+    normalizeFileList(activeFiles).some((token) => /^note:/i.test(token) || /^doc:/i.test(token)) &&
+    q.length <= 220 &&
+    !GENERAL_CURRICULUM.test(q)
+  ) {
+    return true;
+  }
   if (
     q.length <= 120 &&
     !GENERAL_CURRICULUM.test(q) &&
@@ -130,39 +172,85 @@ export function shouldAutoRouteLectureToDocument(utterance, activeFiles = []) {
   return shouldBindToUploadedDocuments(utterance, activeFiles);
 }
 
-export function resolveStudyMaterial(store, userId, rawList = []) {
-  const { names, noteIds, documentIds } = parseStudyRefs(rawList);
+function resolveMaterialForToken(store, userId, token) {
+  const ref = String(token || "").trim();
+  if (!ref) return null;
   const notes = Object.values(store.lecture_notes || {}).filter((row) => row.user_id === userId);
   const docs = Object.values(store.documents || {}).filter(
     (row) => row.user_id === userId && String(row.extracted_text || "").trim(),
   );
-
-  for (const id of noteIds) {
-    const note = notes.find((row) => row.id === id);
+  const noteId = ref.match(/^note:([a-f0-9-]{36})$/i)?.[1];
+  if (noteId) {
+    const note = notes.find((row) => row.id === noteId);
     const text = lectureExtractedText(note);
     if (text) return materialRow("note", note, text);
+    return null;
   }
-
-  for (const id of documentIds) {
-    const doc = docs.find((row) => row.id === id);
+  const docId = ref.match(/^doc:([a-f0-9-]{36})$/i)?.[1];
+  if (docId) {
+    const doc = docs.find((row) => row.id === docId);
     if (doc) return materialRow(doc.kind || "pdf", doc, doc.extracted_text);
+    return null;
   }
+  const lower = ref.toLowerCase();
+  const note = notes.find((row) => String(row.filename || "").toLowerCase() === lower);
+  const noteText = lectureExtractedText(note);
+  if (noteText) return materialRow("note", note, noteText);
+  const doc = docs.find((row) => {
+    const fn = String(row.filename || row.title || "").toLowerCase();
+    return fn === lower;
+  });
+  if (doc) return materialRow(doc.kind || "pdf", doc, doc.extracted_text);
+  return null;
+}
 
-  if (names.size) {
-    const note = notes.find((row) => names.has(String(row.filename || "").toLowerCase()));
-    const text = lectureExtractedText(note);
-    if (text) return materialRow("note", note, text);
-    const doc = docs.find((row) => names.has(String(row.filename || row.title || "").toLowerCase()));
-    if (doc) return materialRow(doc.kind || "pdf", doc, doc.extracted_text);
+async function hydrateNoteMaterial(store, userId, token) {
+  const noteId = String(token || "").match(/^note:([a-f0-9-]{36})$/i)?.[1];
+  if (!noteId) return resolveMaterialForToken(store, userId, token);
+  const full = await loadLectureNote(store, userId, noteId);
+  const text = lectureExtractedText(full);
+  if (full && text) return materialRow("note", full, text);
+  return resolveMaterialForToken(store, userId, token);
+}
+
+/** Prefer full Postgres note text; always the primary (latest) ref for this turn. */
+export async function resolveStudyMaterialAsync(store, userId, rawList = [], utterance = "") {
+  const ordered = orderedStudyRefs(rawList);
+  const primary = primaryStudyRef(ordered, utterance);
+  if (primary) {
+    const hit = await hydrateNoteMaterial(store, userId, primary);
+    if (hit) return hit;
   }
+  for (let i = ordered.length - 1; i >= 0; i -= 1) {
+    const hit = await hydrateNoteMaterial(store, userId, ordered[i]);
+    if (hit) return hit;
+  }
+  return null;
+}
 
+export function resolveStudyMaterial(store, userId, rawList = [], utterance = "") {
+  const ordered = orderedStudyRefs(rawList);
+  const primary = primaryStudyRef(ordered, utterance);
+  if (primary) {
+    const hit = resolveMaterialForToken(store, userId, primary);
+    if (hit) return hit;
+  }
+  for (let i = ordered.length - 1; i >= 0; i -= 1) {
+    const hit = resolveMaterialForToken(store, userId, ordered[i]);
+    if (hit) return hit;
+  }
   return null;
 }
 
 function lectureExtractedText(note) {
-  const text = String(note?.processed_text || note?.excerpt || "").trim();
-  if (looksLikeBinaryLeakInText(text)) return "";
-  return text;
+  if (!note) return "";
+  let best = "";
+  for (const raw of [note.processed_text, note.source_text, note.transcription, note.excerpt]) {
+    const text = String(raw || "").trim();
+    if (!text || looksLikeBinaryLeakInText(text)) continue;
+    if (text.length > best.length) best = text;
+  }
+  return best.slice(0, 48_000);
 }
 
 function materialRow(kind, row, extractedText) {
@@ -185,7 +273,14 @@ function chunkEstimate(text) {
 
 export function expandDocumentFollowUp(utterance, material) {
   const text = String(utterance || "").trim();
-  if (!material?.title || !/\b(point|paragraph|section|slide|page)\s*\d+|explain\s+(?:the\s+)?(?:second|third|2nd|3rd)|^#\d+\b/i.test(text)) {
+  if (!material?.title) return utterance;
+  if (LAB_REPORT_FOLLOWUP.test(text)) {
+    return (
+      `${text}\n\n` +
+      `(Answer only from "${material.title}". Address this specific question with test names and values from the file — do not repeat a general summary.)`
+    );
+  }
+  if (!/\b(point|paragraph|section|slide|page)\s*\d+|explain\s+(?:the\s+)?(?:second|third|2nd|3rd)|^#\d+\b/i.test(text)) {
     return utterance;
   }
   return `${text}\n\n(Answer only from the attached lecture/file: "${material.title}".)`;

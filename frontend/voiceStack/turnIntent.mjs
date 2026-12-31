@@ -1,6 +1,8 @@
 /**
  * Structured turn intent: rules first, optional LLM with recent chat context.
  */
+import { extractQuizTopic } from "./workflow.mjs";
+
 const INTENTS = new Set(["quiz", "roadmap", "profile_update", "progress", "research", "clarify", "general"]);
 
 export function researchTopicsFromContext(ctx = {}) {
@@ -22,7 +24,7 @@ export function isStraightforwardStudyQuestion(text, ctx = {}) {
   if (!u || u.length < 2) return false;
   if (isResearchHistoryRecall(u)) return false;
   if (ctx.active_quiz?.phase === "asking") return false;
-  if (/\b(quiz|mcqs?|test\s+me|pub\s*med|research\s+papers?|roadmap|what\s+did\s+i\s+research|my\s+memories)\b/i.test(u)) {
+  if (/\b(quiz|mcqs?|test\s+me|practice\s+questions|multiple\s+choice|pub\s*med|research\s+papers?|roadmap|what\s+did\s+i\s+research|my\s+memories)\b/i.test(u)) {
     return false;
   }
   if (isTeachOrExplainRequest(u)) return true;
@@ -103,7 +105,7 @@ export function ruleClassifyTurnIntent(utterance, ctx = {}) {
   }
   const lower = text.toLowerCase();
   const topics = researchTopicsFromContext(ctx);
-  const wantsQuiz = /\b(quiz|mcqs?|test\s+me|multiple\s+choice)\b/i.test(text);
+  const wantsQuiz = /\b(quiz|mcqs?|test\s+me|multiple\s+choice|practice\s+questions|vignette\s+quiz)\b/i.test(text);
   const historyRef = /\b(previously|earlier|before|last\s+time|what\s+i\s+searched|searched|researched|looked\s+up|pehle|pahle|maine|kri\s+thi|kiya\s+tha)\b/i.test(text);
 
   if (wantsQuiz && (historyRef || (!extractQuizTopic(text) && topics.length))) {
@@ -208,15 +210,6 @@ export async function classifyTurnIntent(utterance, ctx = {}, chatJson = null) {
   } catch {
     return ruled;
   }
-}
-
-function extractQuizTopic(utterance) {
-  return (
-    utterance.match(/\b(?:quiz|test)\s+me\s+(?:on|about)\s+(.+?)[.?!]?$/i)?.[1]?.trim()
-    || utterance.match(/\b(?:generate|create)\s+(?:a\s+)?quiz\s+(?:based\s+on|on|about)\s+(.+?)[.?!]?$/i)?.[1]?.trim()
-    || utterance.match(/\b(?:quiz|mcqs?)\s+(?:on|about|for)\s+(.+?)[.?!]?$/i)?.[1]?.trim()
-    || null
-  );
 }
 
 export function profileExamFromUtterance(text) {
