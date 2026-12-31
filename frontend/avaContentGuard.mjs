@@ -6,6 +6,7 @@
 const PDF_MAGIC = Buffer.from("%PDF");
 const ZIP_MAGIC = Buffer.from("PK\x03\x04");
 const ID3_MAGIC = Buffer.from("ID3");
+const OLE_MAGIC = Buffer.from([0xd0, 0xcf, 0x11, 0xe0]);
 
 const BINARY_TEXT_PATTERNS = [
   /ID3[\x00-\x04*]/,
@@ -19,6 +20,7 @@ export const MEDIA_KIND = {
   PDF: "pdf",
   TEXT: "text",
   DOCX: "docx",
+  DOC: "doc",
   IMAGE: "image",
   AUDIO: "audio",
   VIDEO: "video",
@@ -47,6 +49,12 @@ export function sniffMediaKind(buffer, filename = "", contentType = "") {
     || type === "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
   ) {
     return MEDIA_KIND.DOCX;
+  }
+  if (
+    buf.subarray(0, 4).equals(OLE_MAGIC)
+    && (lower.endsWith(".doc") || type === "application/msword")
+  ) {
+    return MEDIA_KIND.DOC;
   }
 
   if (type.startsWith("audio/") || /\.(mp3|m4a|wav|ogg)$/i.test(lower)) return MEDIA_KIND.AUDIO;

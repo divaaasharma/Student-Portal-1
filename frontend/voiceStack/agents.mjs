@@ -3,12 +3,15 @@
 import { DOCUMENT_UNAVAILABLE } from "../documentGrounding.mjs";
 import { briefToSpokenSummary, resolveResearchQuery, topPublicCitations } from "../medicalSearch.mjs";
 import { drugFactsViaMcp, mcpToolsEnabled } from "../mcp/mcpClient.mjs";
-import { resolveStudyMaterial } from "../studyMaterial.mjs";
+import { orderedStudyRefs, resolveStudyMaterial } from "../studyMaterial.mjs";
 
-function pickStudyMaterial(store, userId, ctx) {
+function pickStudyMaterial(store, userId, ctx, utterance = "") {
   if (ctx?.studyMaterial?.extractedText) return ctx.studyMaterial;
-  const refs = [...(ctx?.activeStudyRefs || []), ...(Array.isArray(ctx?.activeFiles) ? ctx.activeFiles : [])];
-  return resolveStudyMaterial(store, userId, refs);
+  const refs = orderedStudyRefs([
+    ...(ctx?.activeStudyRefs || []),
+    ...(Array.isArray(ctx?.activeFiles) ? ctx.activeFiles : []),
+  ]);
+  return resolveStudyMaterial(store, userId, refs, utterance);
 }
 
 export function createVoiceAgents(deps) {
@@ -146,7 +149,7 @@ export function createVoiceAgents(deps) {
     async document(utterance, ctx, plan) {
       if (typeof groundedAnswer !== "function") return null;
       const store = ensurePlatformChannels(readStore());
-      const material = pickStudyMaterial(store, ctx.user.user_id, ctx);
+      const material = pickStudyMaterial(store, ctx.user.user_id, ctx, plan?.resolved_utterance || utterance);
       if (!material?.extractedText) {
         return { text: DOCUMENT_UNAVAILABLE, materialTitle: ctx.activeFiles?.[0] || "Uploaded study material", groundedMiss: true };
       }

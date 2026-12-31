@@ -69,6 +69,21 @@ export async function extractPdfWithPages(data) {
   }
 }
 
+/** Legacy Word 97–2003 (.doc) — best-effort text from OLE container. */
+export function extractLegacyDocText(data) {
+  const buf = Buffer.isBuffer(data) ? data : Buffer.from(data || []);
+  if (!buf.length) return "";
+  const latin = buf.toString("latin1");
+  const runs = latin.match(/[\x09\x0a\x0d\x20-\x7e\u00a0-\u00ff]{6,}/g) || [];
+  const merged = normalizeExtractedDocumentText(
+    runs
+      .map((row) => row.replace(/\s+/g, " ").trim())
+      .filter((row) => row.length >= 6 && !/^(Root Entry|WordDocument|Data|ObjectPool)$/i.test(row))
+      .join("\n"),
+  );
+  return sanitizeTextForLlm(merged, { label: "DOC extraction" }).slice(0, MAX_EXCERPT);
+}
+
 export function extractDocxText(data) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ava-docx-"));
   const docxPath = path.join(dir, "upload.docx");
@@ -122,6 +137,9 @@ export async function extractDocumentText(data, { filename = "", contentType = "
     pageCount = parsed.pageCount;
   } else if (mediaKind === MEDIA_KIND.DOCX) {
     text = extractDocxText(data);
+    pageCount = null;
+  } else if (mediaKind === MEDIA_KIND.DOC) {
+    text = extractLegacyDocText(data);
     pageCount = null;
   } else if (mediaKind === MEDIA_KIND.TEXT) {
     text = normalizeExtractedDocumentText(data.toString("utf8"));

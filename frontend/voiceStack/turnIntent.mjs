@@ -22,6 +22,10 @@ const ROUTING_SKIP_LLM = new Set(["quiz", "quiz_answer", "roadmap", "profile_upd
 export function isStraightforwardStudyQuestion(text, ctx = {}) {
   const u = String(text || "").trim();
   if (!u || u.length < 2) return false;
+  const sessionFiles = [...(ctx.activeFiles || []), ...(ctx.activeStudyRefs || [])];
+  if (sessionFiles.length && /\b(deficien|abnormal|lab|blood|such\s+person|this\s+patient|reference\s+range)\b/i.test(u)) {
+    return false;
+  }
   if (isResearchHistoryRecall(u)) return false;
   if (ctx.active_quiz?.phase === "asking") return false;
   if (/\b(quiz|mcqs?|test\s+me|practice\s+questions|multiple\s+choice|pub\s*med|research\s+papers?|roadmap|what\s+did\s+i\s+research|my\s+memories)\b/i.test(u)) {

@@ -37,6 +37,7 @@ export function validateLectureUpload(filename, data, contentType = "") {
   const media = sniffMediaKind(buf, filename, contentType);
   if (media === MEDIA_KIND.PDF) return "pdf";
   if (media === MEDIA_KIND.DOCX) return "docx";
+  if (media === MEDIA_KIND.DOC) return "doc";
   if (media === MEDIA_KIND.TEXT) return "note";
   if (media === MEDIA_KIND.AUDIO) return "audio";
   if (media === MEDIA_KIND.VIDEO) return "video";
@@ -47,7 +48,7 @@ export function validateLectureUpload(filename, data, contentType = "") {
     throw err;
   }
   const err = new Error(
-    "Upload a lecture PDF, DOCX, text notes (.txt / .md), or an audio/video file to transcribe.",
+    "Upload a lecture PDF, Word (.doc / .docx), text notes (.txt / .md), or an audio/video file to transcribe.",
   );
   err.statusCode = 400;
   throw err;
@@ -172,6 +173,10 @@ export async function extractLectureDocument(kind, data, { openaiChat, filename 
   if (kind === "docx") {
     const { text, pageCount } = await extractDocumentText(data, { filename, contentType, kind: MEDIA_KIND.DOCX });
     return { text, pageCount, ocrUsed: false, method: "docx" };
+  }
+  if (kind === "doc") {
+    const { text, pageCount } = await extractDocumentText(data, { filename, contentType, kind: MEDIA_KIND.DOC });
+    return { text, pageCount, ocrUsed: false, method: "doc" };
   }
   if (kind === "note") {
     const { text, pageCount } = await extractDocumentText(data, { filename, contentType, kind: MEDIA_KIND.TEXT });
@@ -365,7 +370,83 @@ export function buildAssistantText({ filename, pageCount, summary, studyNotesMar
   return lines.join("\n").trim();
 }
 
-export async function processLectureUpload({ kind, data, filename, title, openaiChat, contentType = "" }) {
+function packageLectureNoteFields({
+  safeText,
+  study,
+  filename,
+  title,
+  pageCount,
+  ocrUsed,
+  methodHint,
+  combinedMethod,
+}) {
+  const chunks = chunkDocumentText(safeText);
+  const assistant_text = sanitizeTextForLlm(
+    buildAssistantText({
+      filename,
+      pageCount: methodHint === "transcript" ? null : pageCount,
+      summary: study.summary,
+      studyNotesMarkdown: study.studyNotesMarkdown,
+      ocrUsed,
+      pagesCovered: study.pages_covered,
+    }),
+    { label: "Assistant lecture summary" },
+  );
+  const topics = (study.topics || []).map((topic) => ({
+    name: topic.name,
+    definition: topic.definition,
+    explanation: topic.explanation,
+    examples: topic.examples || [],
+    questions: (topic.exam_points || []).slice(0, 4).map((point) => ({ prompt: `Exam pearl: ${point}`, answer: point })),
+  }));
+  return {
+    processed_text: safeText,
+    excerpt: safeText.slice(0, 20_000),
+    page_count: pageCount,
+    summary: study.summary,
+    study_notes_markdown: study.studyNotesMarkdown,
+    assistant_text,
+    notes: { title, topics },
+    lecture_chunks: chunks.map((c) => ({ index: c.index, text: c.text })),
+    processing: {
+      method: combinedMethod,
+      ocr_used: ocrUsed,
+      chunk_count: chunks.length,
+      hierarchical: chunks.length > BATCH_CHUNKS,
+      diagram_notes: study.diagram_notes || "",
+      enrichment_pending: false,
+    },
+  };
+}
+
+/** Apply full study-package enrichment to a note that already has extracted [source_text]. */
+export async function enrichLectureNoteFromText(note, openaiChat) {
+  const source = String(note?.source_text || note?.processed_text || "").trim();
+  if (!source) {
+    const err = new Error("This lecture has no extracted text yet.");
+    err.statusCode = 422;
+    throw err;
+  }
+  const safeText = sanitizeTextForLlm(source, { label: "Lecture processing" });
+  const title = note.title || note.filename || "Lecture";
+  const pageCount = note.page_count ?? null;
+  const ocrUsed = Boolean(note.processing?.ocr_used);
+  const study = await buildStudyPackage(safeText, { title, pageCount, ocrUsed }, openaiChat);
+  const methodHint = note.source_kind === "audio" || note.source_kind === "video" ? "transcript" : note.source_kind;
+  const combinedMethod = note.processing?.method || methodHint;
+  return packageLectureNoteFields({
+    safeText,
+    study,
+    filename: note.filename || "lecture.pdf",
+    title,
+    pageCount,
+    ocrUsed,
+    methodHint,
+    combinedMethod,
+  });
+}
+
+export async function processLectureUpload({ kind, data, filename, title, openaiChat, contentType = "", deferStudyPackage = false }) {
   let workKind = kind;
   let workData = data;
   let methodHint = kind;
@@ -390,46 +471,46 @@ export async function processLectureUpload({ kind, data, filename, title, openai
   }
 
   const safeText = sanitizeTextForLlm(text, { label: "Lecture processing" });
+  if (deferStudyPackage) {
+    const preview = compact(safeText).slice(0, 600);
+    const chunks = chunkDocumentText(safeText);
+    return {
+      processed_text: safeText,
+      excerpt: safeText.slice(0, 20_000),
+      page_count: pageCount,
+      summary: preview || "Text extracted from your upload.",
+      study_notes_markdown: "",
+      assistant_text: sanitizeTextForLlm(
+        [
+          `Uploaded **${filename}**${pageCount ? ` (${pageCount} pages)` : ""}.`,
+          "",
+          "You can ask questions about this file right away. Detailed study notes are still being prepared on the server.",
+        ].join("\n"),
+        { label: "Assistant lecture summary" },
+      ),
+      notes: { title, topics: [] },
+      lecture_chunks: chunks.map((c) => ({ index: c.index, text: c.text })),
+      processing: {
+        method: combinedMethod,
+        ocr_used: ocrUsed,
+        chunk_count: chunks.length,
+        hierarchical: chunks.length > BATCH_CHUNKS,
+        diagram_notes: "",
+        enrichment_pending: true,
+      },
+    };
+  }
   const study = await buildStudyPackage(safeText, { title, pageCount, ocrUsed }, openaiChat);
-  const chunks = chunkDocumentText(safeText);
-
-  const assistant_text = sanitizeTextForLlm(
-    buildAssistantText({
-      filename,
-      pageCount: methodHint === "transcript" ? null : pageCount,
-      summary: study.summary,
-      studyNotesMarkdown: study.studyNotesMarkdown,
-      ocrUsed,
-      pagesCovered: study.pages_covered,
-    }),
-    { label: "Assistant lecture summary" },
-  );
-
-  const topics = (study.topics || []).map((topic) => ({
-    name: topic.name,
-    definition: topic.definition,
-    explanation: topic.explanation,
-    examples: topic.examples || [],
-    questions: (topic.exam_points || []).slice(0, 4).map((point) => ({ prompt: `Exam pearl: ${point}`, answer: point })),
-  }));
-
-  return {
-    processed_text: safeText,
-    excerpt: safeText.slice(0, 20_000),
-    page_count: pageCount,
-    summary: study.summary,
-    study_notes_markdown: study.studyNotesMarkdown,
-    assistant_text,
-    notes: { title, topics },
-    lecture_chunks: chunks.map((c) => ({ index: c.index, text: c.text })),
-    processing: {
-      method: combinedMethod,
-      ocr_used: ocrUsed,
-      chunk_count: chunks.length,
-      hierarchical: chunks.length > BATCH_CHUNKS,
-      diagram_notes: study.diagram_notes || "",
-    },
-  };
+  return packageLectureNoteFields({
+    safeText,
+    study,
+    filename,
+    title,
+    pageCount,
+    ocrUsed,
+    methodHint,
+    combinedMethod,
+  });
 }
 
 export function createOpenaiChatClient(config) {

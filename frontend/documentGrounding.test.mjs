@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { normalizeExtractedDocumentText } from "./documentTextNormalize.mjs";
 import {
   chunkDocumentText,
+  formatLabInterpretationAnswer,
   formatSectionOnlyAnswer,
   formatSimpleExplanationAnswer,
   formatStudentAnswer,
@@ -12,6 +13,38 @@ import {
   isDocumentOverviewQuestion,
   isSectionOnlyAnalyserQuestion,
 } from "./documentGrounding.mjs";
+
+const labDoc = `
+Complete blood count
+Hemoglobin 9.2 g/dL (reference 12.0-15.5) LOW — consistent with anemia.
+MCV 72 fL LOW — microcytic pattern.
+Ferritin 8 ng/mL LOW — suggests iron deficiency.
+Platelet count 210 x10^9/L (normal).
+`.trim();
+
+const deficiencyQ = "what kind of deficiency is such person facing";
+const labParsed = parseStudentQuestion(deficiencyQ);
+assert.equal(labParsed.labInterpretation, true);
+const { hits: labHits, reason: labReason } = retrieveChunks(deficiencyQ, labDoc);
+assert.equal(labReason, null);
+assert.ok(labHits.some((h) => /ferritin|hemoglobin/i.test(h.text)));
+
+const labVerified = verifyClaims(
+  [
+    {
+      text: "Low ferritin supports iron deficiency.",
+      source_index: 1,
+      quote: "Ferritin 8 ng/mL LOW — suggests iron deficiency.",
+      term: "Iron deficiency",
+      plain: "Iron stores are low on this report.",
+    },
+  ],
+  labHits,
+);
+const labFormatted = formatLabInterpretationAnswer(labVerified, labHits);
+assert.ok(labFormatted.includes("## Findings from your report"));
+assert.ok(labFormatted.includes("Iron deficiency"));
+assert.ok(!labFormatted.includes("## Summary"));
 
 const doc = `
 Heart failure (HF) is a clinical syndrome of reduced cardiac output.

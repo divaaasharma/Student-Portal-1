@@ -32,6 +32,10 @@ const noteText = await extractLectureDocument("note", Buffer.from("Lecture line 
 assert.match(noteText.text, /\[Page 1\]/);
 
 assert.equal(validateLectureUpload("audio.mp3", Buffer.from("ID3\x04\x00")), "audio");
+assert.equal(
+  validateLectureUpload("legacy.doc", Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0, 0, 0, 0])),
+  "doc",
+);
 assert.equal(isCorruptLectureText("ID3\u0004\u0000 junk"), true);
 assert.equal(isCorruptLectureText("Normal lecture about photosynthesis."), false);
 assert.equal(validateLectureUpload("notes.txt", Buffer.from("hello")), "note");
